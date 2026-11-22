@@ -1,27 +1,19 @@
 # Shared setup
 
-Apps and settings that both phones use. Debloat the stock phone first, see [Debloat](debloat.md).
+Apps and settings every phone gets. Debloat the stock phone first, see [Debloat](debloat.md).
 
 ## Apps
 
-Use Obtainium as the only app store. Its export is the app list: set it up once, export it, and import it on the next phone. No second copy lives in this repository.
+Obtainium is the only app store; its export is the app list. `task ui-backup -- --app dev.imranr.obtainium` stores it in `policy/data/obtainium/obtainium.json`, dropping versions, changelogs, timestamps and asset lists and ordering apps by package id; Obtainium refills the rest on its next check. `task ui-restore -- --app dev.imranr.obtainium` brings it back, and each app installs from it.
 
-On a fresh phone, enable USB debugging, attach the cable, and run:
-
-```sh
-task init
-```
-
-`task init` reads `policy/init.txt` in order and installs Shizuku-Next, then Obtainium. It verifies each APK, then starts Shizuku's server over USB so the server holds adb permissions and Obtainium can install every app through it. Keep the cable attached until it prints `started`.
-
-For one app:
+Fresh phone: enable USB debugging, attach the cable, run `task init`. It reads `policy/init.txt`, installs Shizuku-Next and Obtainium, verifies each APK, and starts Shizuku's server over USB so Obtainium installs every app through it. Keep the cable until it prints `started`.
 
 ```sh
 task install -- dev.imranr.obtainium
 task install -- dev.imranr.obtainium --dry-run
 ```
 
-An app is one directory under `policy/data`, holding one `app.py`. The file holds the package id, the release facts when it is installed from a release, the device state it needs, and its screen walks. The package id is written once, at the top.
+An app is one directory under `policy/data` with one `app.py`: package id written once at the top, release facts, device state, screen walks.
 
 ```python
 from uiu.dsl import app
@@ -38,13 +30,11 @@ APP = app(
 )
 ```
 
-The release URL must be a `.../releases/latest` endpoint, `assets` maps an ABI to a release file with a `universal` fallback, `checksum` says where the digest comes from (`asset` for a publisher's `.sha256`, `digest` for the digest GitHub records), and `start` is optional. An app with no `install` arrives some other way. Adding an app is adding a directory; no shared code changes.
-
-The app list comes back with `task ui-restore -- --app dev.imranr.obtainium`, and each app then installs from it.
+The release URL must end in `/releases/latest`; `assets` maps an ABI to a release file with a `universal` fallback; `checksum` is `asset` for the publisher's `.sha256` or `digest` for GitHub's; `start` is optional; no `install` means the app arrives another way. Adding an app is adding a directory.
 
 ## Settings
 
-`policy/profile.conf` holds device settings, and each app's own file holds what belongs to that app. They are one declaration split by subject, and declaring the same key twice is an error. One snapshot covers both.
+`policy/profile.conf` holds device settings, each app file holds its own. Together they are one declaration, a duplicate key is an error, and one snapshot covers both.
 
 ```sh
 task apply            # dry run
@@ -53,83 +43,47 @@ task verify           # report drift
 task revert           # restore the values captured before the last apply
 ```
 
-`task apply -- --yes` grants every permission, app op, role and doze entry declared across `policy/data/*/app.py` in one run with one snapshot, and enables the accessibility and notification-listener services named in `policy/profile.conf`.
+`apply -- --yes` grants every permission, app op, role and doze entry across `policy/data/*/app.py` in one run and enables the services named in `profile.conf`. The section picks the store:
 
-The section decides the store:
-
-- `system`, `secure`, `global`: the Settings provider, Android's settings database.
-- `telephony` and the other listed DeviceConfig namespaces: DeviceConfig, a system settings store split into namespaces.
+- `system`, `secure`, `global`: the Settings provider.
+- `telephony` and the listed DeviceConfig namespaces: DeviceConfig.
 - `permissions`, `appops`, `role`, `deviceidle`, `standby`, `locale`, `applinks`, `applinks_domain`, `applinks_selection`: their own service.
 
-An unknown section is an error, never a silent write.
+An unknown section is an error. App-scoped keys name the package (`<package>:<permission>` for permissions, app ops and domains, the package alone otherwise); an entry for a package not installed for user 0 is skipped and counted, so one file covers both phones.
 
-App-scoped entries name the package in the key: `<package>:<permission>` for permissions, app ops and domains, and the package alone for the rest. An entry whose package is not installed for user 0 is skipped and counted, so one file covers both phones.
+Every write is read back, because the platform sometimes accepts one and ignores it. A key is `explicit` (apply writes, revert restores), `implicit` (derived; apply writes, revert resets) or `unset` (nothing stored, which is how a typo shows up). DeviceConfig rejects unknown keys; the Settings provider echoes them back, so a vendor key can read as matching while the UI ignores it, and a setting that matters on one phone belongs in a per-phone file.
 
-Every write is read back. Exit 0 does not prove a change: the platform accepts some writes and then ignores them. Only the stored value decides.
-
-Each key reads one of three ways:
-
-- `explicit`: a value somebody set. Apply writes it; revert puts it back.
-- `implicit`: the platform derived it because nobody set one. Apply writes the target; revert resets the key so the derived value returns.
-- `unset`: the store has nothing. This is how a typo in a package or domain shows up.
-
-DeviceConfig rejects an unknown key loudly. The Settings provider accepts any key and echoes it back, so a vendor setting can read as matching on a phone whose UI ignores it. Keep a setting that matters on only one phone in a per-phone file.
-
-An app's own preferences under `/data/data/<package>` need root, so a profile stops at platform-side state. Apps that keep files under `/sdcard/Android/data/<package>/` are the exception: adb can copy those directly, and that is how Obtainium's app list moves.
+Preferences under `/data/data/<package>` need root, so a profile stops at platform state; apps keeping files under `/sdcard/Android/data/<package>/` are the exception, which is how Obtainium's list moves.
 
 ## Steps no command can do
 
-These are the only things left by hand once per phone. Everything else is a command above, or a walk in the app's own file: `task ui-setup -- --app <package>` for in-app settings and `task ui-restore -- --app <package>` for a stored export.
+By hand, once per phone; everything else is a command above or a walk (`task ui-setup -- --app <package>`, `task ui-restore -- --app <package>`).
 
-### Shizuku-Next
+- **Shizuku-Next**: grant auto-start, enable Start on boot, allow Background processes; Android 12+ otherwise kills the boot-started server. `WRITE_SECURE_SETTINGS` is an install permission, so `apply` cannot verify it:
 
-Grant the auto-start permission, enable Start on boot in Shizuku, and allow Background processes in its permissions page. Android 12 and later otherwise kills the server started at boot. `WRITE_SECURE_SETTINGS` is an install permission, so `apply` cannot verify it:
+  ```sh
+  adb shell pm grant moe.shizuku.privileged.api android.permission.WRITE_SECURE_SETTINGS
+  ```
 
-```sh
-adb shell pm grant moe.shizuku.privileged.api android.permission.WRITE_SECURE_SETTINGS
-```
+- **Mindful**: set the screen time limits and bedtime.
+- **MicroG**: run the self-check.
+- **Orbot**: start it and enable VPN mode.
+- **Aurora Store**: tap **Anonymous** on the splash screen; the status moves from "Requesting new session" to "Verifying new session" and lands on the grid. Nothing is typed.
+- **IronFox**: add-on pages are GeckoViews the engine cannot read, so install two add-ons by hand; open each link inside IronFox, tap **Add to Firefox**, then **Add**:
+  - `https://addons.mozilla.org/android/addon/istilldontcareaboutcookies/`
+  - `https://addons.mozilla.org/android/addon/darkreader/`
 
-### Mindful
-
-Set the screen time limits and the bedtime.
-
-### MicroG
-
-Run the self-check.
-
-### Orbot
-
-Start it, and turn on VPN mode.
-
-### Aurora Store
-
-Tap **Anonymous** on the splash screen. The status moves through "Requesting new session" to "Verifying new session" and the app lands on its grid. Nothing is typed and no Google account is involved.
-
-### IronFox
-
-An add-on page is a GeckoView with no controls the engine can read, so the two extra add-ons are installed by hand. Open each link inside IronFox, tap **Add to Firefox**, then **Add**:
-
-- `https://addons.mozilla.org/android/addon/istilldontcareaboutcookies/`
-- `https://addons.mozilla.org/android/addon/darkreader/`
-
-They are listed under **Extensions**, in the `⋮` menu and in Settings, not under an "Add-ons" label. The switch that allows the installation, and Brave as the default search engine, are set by the app's setup walk.
-
-### OsmAnd
-
-Restore a `.osf` from the phone-sync folder: map screen > the bottom-left menu button > Settings > **Import/export** > **Import from file** > pick the `.osf` > tick the three rows on "Select the data to be imported." (**Continue** stays disabled until at least one is ticked) > **Continue** > **Replace all** > **Restart**.
-
-### Round Sync
-
-The config and the sync triggers come back with `task ui-restore -- --app de.felixnuesse.extract`. The stored zip is `secrets/roundsync/roundsync.zip` because `rclone.conf` inside it carries the WebDAV password. A phone that never saw the backup has the remote without that password until it is typed once in the app.
+  They appear under **Extensions** (in the `⋮` menu and Settings), not "Add-ons"; the install switch and Brave as default search engine are set by the setup walk.
+- **OsmAnd**: restore a `.osf` from the phone-sync folder: map screen > bottom-left menu > Settings > **Import/export** > **Import from file** > pick the `.osf` > tick three rows (**Continue** stays disabled until one is ticked) > **Continue** > **Replace all** > **Restart**.
+- **Round Sync**: `task ui-restore -- --app de.felixnuesse.extract` brings back config and triggers. The zip lives in `secrets/roundsync/roundsync.zip` because `rclone.conf` holds the WebDAV password; a phone without the backup has the remote but no password until it is typed once.
 
 ## Backups
 
-- Keep pictures and downloads backed up.
-- Run Round Sync to copy new backups to the server.
+Back up pictures and downloads, and run Round Sync to copy new backups to the server.
 
 ## App settings through their own UI
 
-For app preferences, use the app's own export and import, driven by the walks in the app's own file:
+App preferences move through the app's own export and import, driven by walks in its file:
 
 ```
 policy/data/<app>/app.py                  committed: package, install facts, device state, walks
@@ -139,98 +93,52 @@ secrets/<app>/<export>.private.json       private: the values that were zeroed, 
 secrets/<app>/<export>.zip                private: an export that cannot be split, SOPS-encrypted
 ```
 
-The walk is Python, built with `uiu.dsl`:
+A walk is Python built with `uiu.dsl`, and the module-level `APP` is the whole contract; a step that cannot run fails at load. Selectors are `text`, `id`, `desc`, `text_contains`, `class_name` (`class`, renamed) and `index`. See any `policy/data/*/app.py`.
 
-```python
-from uiu.dsl import app, ensure, key, launch, pull, push, tap, wait
+Two trees: most recipes are public policy, while an export describes one person's phone. The private tree is `--secrets`, `ANDROID_SECRETS_DIR` or `./secrets`, in that order, and is its own git repository; a private app keeps `<app>/app.py` there in plaintext, and the store reads both trees.
 
-APP = app(
-    package="com.example.demo",
-    artifact="demo.json",
-    setup=[
-        push("demo-settings.json", "/sdcard/Download/demo-settings.json"),
-        launch("com.example.demo/.MainActivity", clear=True),
-        wait(text="Settings"),
-        tap(text="Settings"),
-        wait(text="Import from file"),
-        tap(text="Import from file"),
-        ensure(True, text="Show updates"),
-    ],
-    backup=[
-        key("KEYCODE_HOME"),
-        launch("com.example.demo/.MainActivity", clear=True),
-        pull("/sdcard/Download/demo.json", "{{artifact}}"),
-    ],
-    restore=[
-        push("{{artifact}}", "/sdcard/Download/demo.json"),
-    ],
-)
-```
+Every private export is a SOPS envelope encrypted to one age key in the binary store, so plaintext returns byte for byte; `uiu` decrypts in memory and encrypts on write. The key is `SOPS_AGE_KEY` in `secretspec.toml` (system keyring; `secretspec set SOPS_AGE_KEY` once per machine). A missing key stops any command that needs an encrypted file; it is the only copy, so back it up offline and see `secrets/README.md`.
 
-The module-level `APP` is the whole contract. Selector arguments are `text`, `id`, `desc`, `text_contains`, `class_name` and `index`; `class_name` is the probe's `class`, renamed because Python reserves that word. A step that cannot run fails when the app file loads, not halfway through a run.
+App files, selector lists and undo copies under `.state/ui/<package>/` (pre-restore export at 0600) stay plaintext and must not be synced or committed.
 
-There are two trees because most recipes are policy anyone may read, while an export describes one person's phone and some apps are themselves private. The folder name maps one tree to the other. The private tree is `--secrets`, `ANDROID_SECRETS_DIR`, or `./secrets`, in that order. It is its own git repository. An app that must not be public keeps its file there as `<app>/app.py`, plaintext because the repository is private; the store reads app files from both trees.
+Two lists decide what must not be published:
 
-Every export file in the private tree is a SOPS envelope encrypted to one age key, in SOPS's binary store so the plaintext returns byte for byte. App files and the selector list are policy, not export data, so they stay plaintext because the repository is private. `uiu` decrypts in memory on read and encrypts before writing, so a plaintext export never lands there. The age private key is the `SOPS_AGE_KEY` secret in `secretspec.toml`, which keeps it in the system keyring:
+- `redact`: thrown away; exports zero it and restore empties the field.
+- `private`: kept in the private tree; the public file keeps the zero, restore merges the half back, verify compares both, a missing file is refused.
 
-```sh
-secretspec set SOPS_AGE_KEY    # once per machine
-```
-
-A missing key stops any command that needs an encrypted file, naming the file. `uiu list` reads no selectors, so it needs no key, and it appends `plaintext` to a stored export that is not a SOPS envelope. The keyring entry is the only copy, so back the age key up somewhere offline; `secrets/README.md` has the recovery and rotation commands.
-
-Some files stay plaintext on purpose: app files and selector lists, because they are policy and the repository is private; undo copies under `.state/ui/<package>/`, which hold the pre-restore export at 0600 and must not be synced or committed; and a verify or restore export in a temp directory until it is published.
-
-Two lists decide what happens to a value that must not be published:
-
-- `redact` throws it away. Every export zeroes it, and a restore resets the field to empty.
-- `private` keeps it in the private tree. The public file keeps the zero of its type, and restore merges the private half back before pushing. Verify compares both halves, so a change is still reported. A missing private file is refused.
-
-A path may appear in one list or the other, never both. `private` needs a JSON export. `volatile` names fields that change on their own, such as timestamps. `sort` names lists whose order means nothing, such as `apps`, so exports compare equal.
-
-`private` can name a file. That is the safer default, because the list itself says which entries exist:
+A path is in one list, never both. `private` needs JSON and may name a file, the safer default because the list states which entries exist:
 
 ```json
 "private": "private.json"
 ```
 
-```json
-[
-  "settings.accountToken",
-  "apps[id=com.example.bank]"
-]
-```
-
-A plain path moves one value out. A path with an identity moves one list element out and leaves the others public. An identity that matches nothing fails, because publishing the entry it should hide is worse. A plain path the app may omit is only a warning. A path that would cross a list is refused; use an identity instead. Neither list covers a value whose path or shape changes with your data.
+A plain path moves one value; a path with an identity (`apps[id=com.example.bank]`) moves one element and leaves the rest public. An identity matching nothing fails, a plain path the app may omit only warns, and a path crossing a list is refused. Neither list handles a value whose path changes with your data. `volatile` names self-changing fields, `sort` names lists whose order is meaningless, so exports compare equal.
 
 ```sh
 task ui-list                                  # app files and whether an export is stored
 task ui-setup -- --app com.aurora.store       # run the in-app setup walk
+task ui-setup -- --app com.sec.android.app.clockpackage  # 05:40 weekday alarm
+task ui-setup -- --app com.android.settings              # Sleeping Do Not Disturb rule
+task ui-setup -- --app md.obsidian                       # Nextcloud sync plugin
 task ui-backup -- --app eu.ottop.yamlauncher  # export and store
 task ui-verify -- --app eu.ottop.yamlauncher  # re-export and diff
 task ui-restore -- --app eu.ottop.yamlauncher # push the stored export back
 ```
 
-The engine is `uiu`, run with `uv run uiu`; the `task ui-*` names call it. It drives the phone through uiautomator2, whose server runs as the shell user, so nothing is installed on the device. A step is one action: `launch`, `tap`, `type`, `clear`, `wait`, `key`, `scroll`, `sleep`, `pull`, `push`, `capture`, `assert`, `shell`, `ensure` and `if_absent`.
+Obsidian's vault must be named like the desktop's, because that name is the remote folder; the first sync pulls notes, attachments and plugin settings. The engine is `uiu` (`uv run uiu`), driving uiautomator2 as the shell user, so nothing is installed on the device. A step is one action: `launch`, `tap`, `type`, `clear`, `wait`, `key`, `scroll`, `sleep`, `pull`, `push`, `capture`, `assert`, `shell`, `ensure`, `if_absent`.
 
-Selectors match on `text`, `id`, `desc` or `textContains`, plus `index` for duplicates. They never use coordinates. A `type` without a selector writes into the field the previous step focused, which is the way into a search box with no label. `launch` with `"clear": true` stops the app first, so a run starts at the root screen. `pull` with `"newest": true` takes the newest match of a device glob. A pull waits for the file instead of a recipe sleeping first.
+Selectors use `text`, `id`, `desc` or `textContains` plus `index`, never coordinates. `type` without a selector fills the focused field, for unlabelled search boxes. `launch` with `"clear": true` starts at the root screen; `pull` with `"newest": true` waits for the newest glob match. Repeated runs stay safe: `ensure` taps only when the state differs, `if_absent` runs a block only when nothing matches, `wait` takes `checked` or `absent`, `scroll` takes `until`. A webview control without a label needs `shell` and `input tap`; only Obsidian does this, for the drawer's gear, assuming 1080x2340.
 
-Some steps exist because a run has to be safe to repeat. `ensure` taps a row only when its checked state differs. `if_absent` runs a block of steps only when its selector matches nothing, which is how a one-time item is created without creating a second copy. `wait` takes `checked` to wait on a switch, `absent` to wait for a dialog to go away, and `scroll` takes `until` to stop as soon as the target appears.
+Restore with a backup exports the current state first and stops if it matches; otherwise it prints the diff, writes an undo copy to `.state/ui/<package>/`, and refuses without `--force`. After the import it exports again and prints `restored` only on a match. Without a backup it pushes the stored file. A lock or biometrics gate blocks a recipe, so leave those apps off a driven phone. Exports compare by content, not bytes: `volatile` masked and `sort` ordered in JSON, zips member by member, so `task ui-verify` stays green.
 
-Restore is guarded when the recipe has a backup. It exports the current state first, compares it with the stored export and overlay, and stops if they match. When they differ it prints the diff, writes an undo copy under `.state/ui/<package>/`, and refuses without `--force`. After the import it exports again and prints `restored` only when the phone matches; otherwise it reports a failure with the undo copy's path. A recipe with no backup has nothing to compare, so it pushes the stored file as it is. Apps with a lock or biometrics gate will block a recipe, so leave those off on a driven phone.
-
-Two exports compare by content, not by bytes. A JSON export has its `volatile` fields masked and its `sort` lists ordered; a zip is compared member by member, ignoring the archive's own timestamps, so `task ui-verify` stays green for the apps whose export is an archive.
-
-Write a walk by probing the screens, not by guessing:
+Write a walk by probing, not guessing:
 
 ```sh
 task ui-probe -- --launch dev.imranr.obtainium/.MainActivity --clear \
   --tap '{"desc": "Settings"}' --tap '{"desc": "Import/export"}'
 ```
 
-The probe prints one line per control with the exact selector a step takes. Flutter apps (Obtainium is one) put labels in `content-desc`, which the probe reports as `desc`, so a selector written against `text` will miss them. `--step` takes a step as JSON, for actions `--tap` cannot express. A failed step prints the step and the screen it saw.
-
-Some apps have no export. Their recipe uses `capture` instead, which writes the settings screens as XML into `<secrets>/<app>/captures/`. That is a record to diff against, not something that can be replayed.
+The probe prints the exact selector per control. Flutter apps (Obtainium is one) put labels in `content-desc`, reported as `desc`, so a `text` selector misses them. `--step` takes a step as JSON for what `--tap` cannot express. Apps with no export use `capture`, writing the screens as XML into `<secrets>/<app>/captures/`, a record to diff against, not a replay.
 
 ## Apps no longer installed
 

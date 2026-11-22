@@ -1,14 +1,13 @@
 # Android dotfiles
 
-Tooling and notes for two Android phones: a personal phone on a custom ROM (a community-built Android image) and a work phone on its stock firmware (what the manufacturer ships). Device models, codenames and serials are deliberately not recorded here.
+Tooling and notes an Android phone, with 2 options: a custom ROM (a community-built Android image) and a stock firmware (what the manufacturer ships).
 
 ## Guides
 
-- [Custom ROM](docs/custom-rom.md): bootloader, recovery and ROM for the personal phone.
-- [Debloat](docs/debloat.md): what to disable on the stock work phone, and why only disable.
-- [Shared setup](docs/shared-setup.md): apps, accounts and declarative settings both phones use.
+- [Custom ROM](docs/custom-rom.md): bootloader, recovery and ROM.
+- [Debloat](docs/debloat.md): what to disable on the stock firmware, and why only disable.
+- [Shared setup](docs/shared-setup.md): apps, accounts and declarative settings.
 - [App data backup](docs/app-data-backup.md): what app state is reachable without root, and how.
-- [Playbooks](docs/playbooks.md): what to check when something on the phone stops working.
 
 ## Prerequisites
 
@@ -43,7 +42,7 @@ task ui-verify -- --app <package>    # re-export and diff
 task ui-restore -- --app <package>   # replay the artifact, guarded
 ```
 
-An app directory lives in `policy/data/<app>/`; the folder is the app's normalized name, lowercase and path friendly, e.g. `yamlauncher`. One `app.py` holds everything about that app: its package id, its release facts when `task install` or `task init` needs them, the device state it needs, and its walks for setup, backup and restore. Each export is a snapshot of one phone. The artifact commits with the values the walk marks `private` zeroed; only those live in `./secrets/<app>/`, its own repository, ignored here.
+An app directory lives in `policy/data/<app>/`; the folder is the app's normalized name, lowercase and path friendly, e.g. `yamlauncher`. One `app.py` holds everything about that app: its package id, its release facts when `task install` or `task init` needs them, the device state it needs, and its walks for setup, backup and restore.
 
 ## License
 
