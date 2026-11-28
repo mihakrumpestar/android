@@ -120,10 +120,13 @@ task ui-setup -- --app com.aurora.store       # run the in-app setup walk
 task ui-setup -- --app com.sec.android.app.clockpackage  # 05:40 weekday alarm
 task ui-setup -- --app com.android.settings              # Sleeping Do Not Disturb rule
 task ui-setup -- --app md.obsidian                       # Nextcloud sync plugin
+task ui-setup -- --app deckers.thibault.aves.libre       # default photo viewer on One UI
 task ui-backup -- --app eu.ottop.yamlauncher  # export and store
 task ui-verify -- --app eu.ottop.yamlauncher  # re-export and diff
 task ui-restore -- --app eu.ottop.yamlauncher # push the stored export back
 ```
+
+Run the Aves setup after installing Aves Libre on the Samsung phone. It sets and checks the photo viewer without changing video defaults. If another viewer is already the default, clear that app's defaults first in **Settings > Apps > [viewer] > Set as default**. Samsung Camera's thumbnail still targets Samsung Gallery. With Samsung Gallery disabled, review your shots in **Aves Libre > Albums > Camera**.
 
 Obsidian's vault must be named like the desktop's, because that name is the remote folder; the first sync pulls notes, attachments and plugin settings. The engine is `uiu` (`uv run uiu`), driving uiautomator2 as the shell user, so nothing is installed on the device. A step is one action: `launch`, `tap`, `type`, `clear`, `wait`, `key`, `scroll`, `sleep`, `pull`, `push`, `capture`, `assert`, `shell`, `ensure`, `if_absent`.
 
