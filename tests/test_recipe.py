@@ -8,10 +8,10 @@ import subprocess
 from fnmatch import fnmatchcase
 
 import pytest
-from support import ENVELOPE, REPO, VALID, app_file, recipe_from
+from support import ENVELOPE, REPO, VALID, FakeDevice, app_file, recipe_from, xml_node, xml_screen
 
+from uiu import artifacts, runner, spec
 from uiu import recipe as recipes
-from uiu import spec
 from uiu.dsl import if_absent, push, scroll, tap, wait
 from uiu.recipe import RecipeError, Selector, load_private, validate_step
 from uiu.vault import Vault
@@ -32,14 +32,16 @@ def test_obtainium_backup_pulls_manual_exports_only():
     assert step.kind == "pull" and step.newest
 
     name = "obtainium-export-2026-11-22T21-03-04"
-    stem = f"/sdcard/Download/uiu-obtainium/{name}"
+    stem = f"/sdcard/uiu-backup-tmp/obtainium/{name}"
     assert fnmatchcase(f"{stem}.123.json", step.source)
     assert fnmatchcase(f"{stem}.123456.json", step.source)
     assert not fnmatchcase(f"{stem}.123456-auto.json", step.source)
+    assert not fnmatchcase(f"/sdcard/Download/uiu-obtainium/{name}.123.json", step.source)
     assert not fnmatchcase(f"/sdcard/phone-sync/configs/{name}.123.json", step.source)
 
 
-_LOCAL_OBTAINIUM_GRANT = ("Download%2Fuiu-obtainium", "3", "3")
+_LOCAL_OBTAINIUM_GRANT = ("uiu-backup-tmp%2Fobtainium", "3", "3")
+_OLD_OBTAINIUM_GRANT = ("Download%2Fuiu-obtainium", "3", "3")
 _SYNCED_OBTAINIUM_GRANT = ("phone-sync%2Fconfigs", "3", "3")
 
 
@@ -51,8 +53,11 @@ _SYNCED_OBTAINIUM_GRANT = ("phone-sync%2Fconfigs", "3", "3")
         ((_LOCAL_OBTAINIUM_GRANT, _SYNCED_OBTAINIUM_GRANT), 1),
         ((_LOCAL_OBTAINIUM_GRANT, ("phone-sync%2Fconfigs", "1", "1")), 0),
         ((_LOCAL_OBTAINIUM_GRANT, ("phone-sync%2Fconfigs", "3", "1")), 1),
-        ((("Download%2Fuiu-obtainium-copy", "3", "3"),), 1),
-        ((("Download%2Fuiu-obtainium", "3", "1"),), 1),
+        ((_OLD_OBTAINIUM_GRANT,), 1),
+        ((_LOCAL_OBTAINIUM_GRANT, _OLD_OBTAINIUM_GRANT), 1),
+        ((_LOCAL_OBTAINIUM_GRANT, ("Download%2Fuiu-obtainium", "1", "1")), 0),
+        ((("uiu-backup-tmp%2Fobtainium-copy", "3", "3"),), 1),
+        ((("uiu-backup-tmp%2Fobtainium", "3", "1"),), 1),
         ((), 1),
     ],
 )
@@ -81,6 +86,51 @@ def test_obtainium_backup_checks_its_local_tree_before_tapping(trees, expected):
         check=False,
     )
     assert result.returncode == expected, result.stdout + result.stderr
+
+
+_OBTAINIUM_EXPORT_SWITCHES = ("Automatically export on changes", "Export installed apps only")
+
+
+@pytest.mark.parametrize("enabled", [None, *_OBTAINIUM_EXPORT_SWITCHES])
+def test_obtainium_backup_only_taps_export_when_both_switches_are_off(enabled):
+    recipe = spec.parse(REPO / "policy/data/obtainium" / recipes.APP_FILE).recipe
+    assert recipe is not None
+    button = "android.widget.Button"
+    start = recipe.backup.index(tap(desc="Import/export", class_name=button)) + 1
+    end = recipe.backup.index(tap(desc="Obtainium export", class_name=button)) + 1
+    steps = recipe.backup[start:end]
+    device = FakeDevice(
+        xml_screen(
+            xml_node(desc="Obtainium export", cls=button, clickable=True),
+            xml_node(text="All", bounds="[0,100,100,200]"),
+            *(
+                xml_node(
+                    desc=desc,
+                    cls="android.widget.Switch",
+                    checkable=True,
+                    checked=desc == enabled,
+                    bounds=f"[0,{row * 100},100,{(row + 1) * 100}]",
+                )
+                for row, desc in enumerate(_OBTAINIUM_EXPORT_SWITCHES, start=2)
+            ),
+        )
+    )
+    if enabled is None:
+        runner.run(device, recipe, steps)
+        assert device.taps == [(50, 50)]
+    else:
+        with pytest.raises(runner.StepError, match="want false"):
+            runner.run(device, recipe, steps)
+        assert device.taps == []
+
+
+def test_obtainium_backup_omits_device_export_directory():
+    recipe = spec.parse(REPO / "policy/data/obtainium" / recipes.APP_FILE).recipe
+    assert recipe is not None
+    export = '{"settings": {"exportDir": "/sdcard/uiu-backup-tmp/obtainium", "theme": "system"}}'
+    assert json.loads(artifacts.normalize(export, recipe.omit, recipe.sort)) == {
+        "settings": {"theme": "system"}
+    }
 
 
 def test_private_list_is_loaded_from_the_private_tree(tmp_path):

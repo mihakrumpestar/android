@@ -6,7 +6,7 @@ Apps and settings every phone gets. Debloat the stock phone first, see [Debloat]
 
 Obtainium is the only app store; its export is the app list. `task ui-backup -- --app dev.imranr.obtainium` stores it in `policy/data/obtainium/obtainium.json`, dropping versions, changelogs, timestamps and asset lists and ordering apps by package id; Obtainium refills the rest on its next check. `task ui-restore -- --app dev.imranr.obtainium` brings it back, and each app installs from it.
 
-Use the repo task for backups. In Obtainium's **Settings → Import/export**, turn off **Automatically export on changes** and set **Include settings: All**. [Android blocks Obtainium from selecting Downloads itself](https://developer.android.com/about/versions/11/privacy/storage#document-access-restrictions). The walk requires an unsynced `uiu-obtainium` subfolder in Downloads and deletes its temporary export after copying it. Leave the walk blocked if you don't want a subfolder.
+Use the repo task for backups. In Obtainium's **Settings → Import/export**, turn off **Automatically export on changes** and **Export installed apps only**, and set **Include settings: All**. Use **Pick export directory** to select `uiu-backup-tmp/obtainium` in internal storage, outside Downloads and any synced folder. The walk checks that it is Obtainium's only writable folder grant, removes the temporary export after copying it, and leaves the device-specific folder out of the saved settings.
 
 Fresh phone: enable USB debugging, attach the cable, run `task init`. It reads `policy/init.txt`, installs Shizuku-Next and Obtainium, verifies each APK, and starts Shizuku's server over USB so Obtainium installs every app through it. Keep the cable until it prints `started`.
 
@@ -123,6 +123,7 @@ A plain path moves one value; a path with an identity (`apps[id=com.example.bank
 ```sh
 task ui-list                                  # app files and whether an export is stored
 task ui-setup -- --app com.aurora.store       # run the in-app setup walk
+task ui-setup -- --app org.fossify.phone       # turn off dialpad vibrations and beeps
 task ui-setup -- --app com.sec.android.app.clockpackage  # 05:40 weekday alarm
 task ui-setup -- --app com.android.settings              # Sleeping Do Not Disturb rule
 task ui-setup -- --app md.obsidian                       # Nextcloud sync plugin

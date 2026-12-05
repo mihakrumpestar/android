@@ -2,9 +2,22 @@
 
 from urllib.parse import quote
 
-from uiu.dsl import app, if_absent, key, launch, pull, push, scroll, shell, sleep, tap, wait
+from uiu.dsl import (
+    app,
+    assert_checked,
+    if_absent,
+    key,
+    launch,
+    pull,
+    push,
+    scroll,
+    shell,
+    sleep,
+    tap,
+    wait,
+)
 
-_EXPORT_FOLDER = "Download/uiu-obtainium"
+_EXPORT_FOLDER = "uiu-backup-tmp/obtainium"
 _EXPORT_URI = "content://com.android.externalstorage.documents/tree/" + quote(
     f"primary:{_EXPORT_FOLDER}", safe=""
 )
@@ -55,9 +68,15 @@ APP = app(
         wait(desc="Import/export", class_name="android.widget.Button"),
         tap(desc="Import/export", class_name="android.widget.Button"),
         wait(desc="Obtainium export", class_name="android.widget.Button"),
-        # A partial export can erase the private overlay. Require All without
-        # changing the persisted setting also used by automatic exports.
+        # A partial export can erase the private overlay. Require a full manual
+        # export without changing any persisted settings.
         wait(text="All"),
+        assert_checked(
+            False, desc="Automatically export on changes", class_name="android.widget.Switch"
+        ),
+        assert_checked(
+            False, desc="Export installed apps only", class_name="android.widget.Switch"
+        ),
         tap(desc="Obtainium export", class_name="android.widget.Button"),
         wait(desc="Continue"),
         tap(desc="Continue"),
@@ -102,6 +121,7 @@ APP = app(
     omit=[
         "appVersion",
         "exportedAt",
+        "settings.exportDir",
         "settings.lastCompletedBGCheckTime",
         "settings.updateHealthFilteredReleasesCount",
         "apps.lastUpdateCheck",

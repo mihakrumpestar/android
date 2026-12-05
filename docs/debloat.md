@@ -25,7 +25,9 @@ task restore                                    # roll back the newest snapshot
 
 ### Package lists
 
-`policy/packages.txt` holds the packages disabled beyond the main pass, grouped by reason with a comment per group. Apply it with `task disable -- policy/packages.txt`. One list, because they are always applied together; splitting one or two entries per file was overhead with no payoff.
+`policy/packages.txt` records the full disabled package set observed on the stock Galaxy A56 (`SM-A566B`, firmware `A566BXXSFDZK1`, user 0). Play Services (`com.google.android.gms`) is left out so DRAJV can use it. A package that is not listed is left alone, not automatically enabled.
+
+The tool skips any package that is already disabled, including packages disabled by default or until first use. Applying the list disables any listed package that is currently enabled. Review the dry run and set up replacement apps before applying this list after a reset.
 
 The list names only packages that exist on the firmware it targets. An absent package is reported as drift, not a failure. Delete it rather than leaving it to fail forever.
 
