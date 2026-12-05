@@ -1,6 +1,13 @@
 """Obtainium: the installer, and the app list it exports."""
 
+from urllib.parse import quote
+
 from uiu.dsl import app, if_absent, key, launch, pull, push, scroll, shell, sleep, tap, wait
+
+_EXPORT_FOLDER = "Download/uiu-obtainium"
+_EXPORT_URI = "content://com.android.externalstorage.documents/tree/" + quote(
+    f"primary:{_EXPORT_FOLDER}", safe=""
+)
 
 APP = app(
     package="dev.imranr.obtainium",
@@ -17,6 +24,30 @@ APP = app(
     },
     artifact="obtainium.json",
     backup=[
+        # Refuse to tap Export unless the watched folder is the only SAF tree
+        # Obtainium can write. The app can retain read access to old folders.
+        shell(
+            "grants=$(dumpsys activity -a -p {{package}} permissions) && "
+            'printf "%s\\n" "$grants" | '
+            f"awk -v tree='{_EXPORT_URI}' -v folder='{_EXPORT_FOLDER}' "
+            "-v target='targetPkg={{package}}' '"
+            "$1 ~ /^UriPermission[{]/ {"
+            '  is_tree = index($2, "content://") == 1 && index($2, "/tree/") != 0; '
+            "  trees += is_tree; "
+            "  expected = ($2 == tree); owned = writable = 0 "
+            "} "
+            "is_tree { for (i = 1; i <= NF; i++) {"
+            "  if ($i == target) owned = 1; "
+            "  if ($i ~ /^mode=0x[0-3]$/) {"
+            "    modes++; writable = ($i ~ /[23]$/); writers += writable "
+            "  } "
+            '  if (expected && owned && writable && $i == "persisted=0x3") allowed++ '
+            "}} "
+            "END { if (trees != modes || writers != 1 || allowed != 1) {"
+            '  print "Obtainium backup requires " folder " as its only writable export folder"; '
+            "  exit 1 "
+            "}}'"
+        ),
         key("KEYCODE_HOME"),
         launch("dev.imranr.obtainium/.MainActivity", clear=True),
         wait(desc="Settings"),
@@ -24,23 +55,15 @@ APP = app(
         wait(desc="Import/export", class_name="android.widget.Button"),
         tap(desc="Import/export", class_name="android.widget.Button"),
         wait(desc="Obtainium export", class_name="android.widget.Button"),
-        # The selector list decides which entries stay out of the public
-        # artifact; the export must include them so the private half is whole.
-        if_absent(
-            text="All",
-            steps=[
-                tap(text="Exclude secrets"),
-                sleep(1),
-                tap(desc="All"),
-            ],
-        ),
+        # A partial export can erase the private overlay. Require All without
+        # changing the persisted setting also used by automatic exports.
+        wait(text="All"),
         tap(desc="Obtainium export", class_name="android.widget.Button"),
-        # With the export set to "All", Obtainium warns that the file holds
-        # secrets before writing it; with any other setting there is no dialog.
-        sleep(2),
-        tap(desc="Continue", optional=True),
+        wait(desc="Continue"),
+        tap(desc="Continue"),
         pull(
-            "/sdcard/phone-sync/configs/obtainium-export-*.json",
+            # Match timestamped manual exports, not the -auto suffix.
+            f"/sdcard/{_EXPORT_FOLDER}/obtainium-export-????-??-??T??-??-??.[0-9]*[0-9].json",
             "{{artifact}}",
             newest=True,
         ),

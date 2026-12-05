@@ -19,7 +19,7 @@ from typing import Any
 
 from .split import SplitError, parse_selection
 from .tree import Selector
-from .vault import Vault
+from .vault import Vault, encrypted
 from .vault import read as vault_read
 
 APP_FILE = "app.py"
@@ -241,32 +241,30 @@ def _stem(artifact: str) -> str:
     return artifact.rsplit(".", 1)[0]
 
 
-def _text(recipe: Recipe, path: Path) -> str:
-    """Read a UTF-8 file through the recipe's vault, naming the path when it is not."""
-    body = vault_read(recipe, path)
-    try:
-        return body.decode()
-    except UnicodeDecodeError as error:
-        raise RecipeError(f"{path}: not UTF-8: {error}") from error
-
-
-def load_private(recipe: Recipe) -> Recipe:
+def load_private(recipe: Recipe, *, decrypt: bool = True) -> Recipe:
     """Read the selector list a recipe keeps out of the repository.
 
     The file must exist and hold at least one selector. Treating a missing
     overlay as "no private fields" would publish exactly what it hides. The
     loaded list is validated like an inline one, so a malformed selector, or a
     path that is also redacted, cannot slip past the checks `parse` runs.
+    Backup refuses legacy encrypted lists instead of trying to open them.
     """
     if not recipe.private_file:
         return recipe
     path = _join(recipe.data_dir, recipe.private_file)
     try:
-        body = _text(recipe, path)
+        body = vault_read(recipe, path) if decrypt else path.read_bytes()
     except OSError as error:
         raise RecipeError(f"reading {path}: {error.strerror or error}") from error
+    if not decrypt and encrypted(body):
+        raise RecipeError(f"{path}: backup requires a plaintext JSON selector list")
     try:
-        raw = json.loads(body)
+        text = body.decode()
+    except UnicodeDecodeError as error:
+        raise RecipeError(f"{path}: not UTF-8: {error}") from error
+    try:
+        raw = json.loads(text)
     except ValueError as error:
         raise RecipeError(f"{path}: not JSON: {error}") from error
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):

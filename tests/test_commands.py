@@ -12,8 +12,9 @@ from types import SimpleNamespace
 import pytest
 from support import ENVELOPE, VALID, FakeDevice, app_file, recipe_from, xml_node, xml_screen
 
-from uiu import artifacts, commands
+from uiu import artifacts, commands, vault
 from uiu.device import DeviceError
+from uiu.recipe import RecipeError
 from uiu.runner import StepError
 from uiu.store import Store
 from uiu.tree import TreeError
@@ -331,6 +332,34 @@ def write_private_store(root, *, public: bytes, overlay: bytes):
     (apps / "demo" / "demo.json").write_bytes(public)
     (secrets / "demo" / "demo.private.json").write_bytes(overlay)
     return Store(apps=apps, secrets=secrets, state=root / "state")
+
+
+def test_backup_refuses_encrypted_selector_policy_before_touching_the_device(tmp_path, monkeypatch):
+    public = artifacts.dumps({"settings": {"token": "", "keep": 1}})
+    store = write_private_store(tmp_path, public=public, overlay=ENVELOPE)
+    app = tmp_path / "apps" / "demo"
+    private = tmp_path / "secrets" / "demo"
+    (app / "app.py").write_text(app_file({**VALID, "private": "selectors.json"}))
+    selectors = private / "selectors.json"
+    selectors.write_bytes(ENVELOPE)
+
+    def refuse_secret(**_kwargs):
+        pytest.fail("backup tried to decrypt the selector policy")
+
+    monkeypatch.setattr(vault.secretspec, "resolve", refuse_secret)
+    fake = FakeDevice(xml_screen())
+    fake.pull_body = artifacts.dumps({"settings": {"token": "private value"}})
+
+    with pytest.raises(
+        RecipeError, match="backup requires a plaintext JSON selector list"
+    ) as caught:
+        commands.backup(store, "com.example.demo", None, out=io.StringIO(), device=fake)
+
+    assert str(selectors) in str(caught.value)
+    assert fake.unlocks == 0
+    assert fake.pulls == []
+    assert (app / "demo.json").read_bytes() == public
+    assert (private / "demo.private.json").read_bytes() == ENVELOPE
 
 
 def test_verify_sees_a_change_confined_to_the_private_half(tmp_path):

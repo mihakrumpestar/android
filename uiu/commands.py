@@ -7,6 +7,7 @@ question after "no matching node" is always what was there instead.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sys
 import tempfile
@@ -190,9 +191,9 @@ def backup(
     trace: bool = False,
     device: UiDevice | None = None,
 ) -> int:
-    """Run a recipe's backup steps and report the artifact's digest."""
+    """Run a recipe's backup steps and report the digest of the stored bytes."""
     stream: TextIO = out or sys.stdout
-    app = store.load(package)
+    app = store.load(package, decrypt_selectors=False)
     recipe = _recipe_for(app)
     if not recipe.backup:
         # A push-only recipe has a restore but nothing to export, so a backup of
@@ -219,9 +220,11 @@ def backup(
         raise CommandError(
             f"{stored} was not written by this run (modtime {datetime.fromtimestamp(stored.stat().st_mtime).isoformat()})"
         )
-    # The digest is reported, not stored: it is a function of the artifact, so
-    # writing it down would only create a second copy that can go stale.
-    print(f"artifact {stored}\nsha256   {stores.artifact_digest(recipe, stored)}", file=stream)
+    # Hash what's on disk, without reopening the envelope or fingerprinting
+    # private plaintext. Verify and restore compare the canonical content.
+    with stored.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    print(f"artifact {stored}\nsha256   {digest}", file=stream)
     return 0
 
 

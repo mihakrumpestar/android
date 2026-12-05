@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
+from fnmatch import fnmatchcase
 
 import pytest
 from support import ENVELOPE, REPO, VALID, app_file, recipe_from
@@ -21,6 +23,64 @@ def test_all_committed_apps_with_a_walk_parse():
         assert app.name == name
         assert app.package
         assert app.recipe is not None
+
+
+def test_obtainium_backup_pulls_manual_exports_only():
+    app = spec.parse(REPO / "policy/data/obtainium" / recipes.APP_FILE)
+    assert app.recipe is not None
+    step = app.recipe.backup[-1]
+    assert step.kind == "pull" and step.newest
+
+    name = "obtainium-export-2026-11-22T21-03-04"
+    stem = f"/sdcard/Download/uiu-obtainium/{name}"
+    assert fnmatchcase(f"{stem}.123.json", step.source)
+    assert fnmatchcase(f"{stem}.123456.json", step.source)
+    assert not fnmatchcase(f"{stem}.123456-auto.json", step.source)
+    assert not fnmatchcase(f"/sdcard/phone-sync/configs/{name}.123.json", step.source)
+
+
+_LOCAL_OBTAINIUM_GRANT = ("Download%2Fuiu-obtainium", "3", "3")
+_SYNCED_OBTAINIUM_GRANT = ("phone-sync%2Fconfigs", "3", "3")
+
+
+@pytest.mark.parametrize(
+    ("trees", "expected"),
+    [
+        ((_LOCAL_OBTAINIUM_GRANT,), 0),
+        ((_SYNCED_OBTAINIUM_GRANT,), 1),
+        ((_LOCAL_OBTAINIUM_GRANT, _SYNCED_OBTAINIUM_GRANT), 1),
+        ((_LOCAL_OBTAINIUM_GRANT, ("phone-sync%2Fconfigs", "1", "1")), 0),
+        ((_LOCAL_OBTAINIUM_GRANT, ("phone-sync%2Fconfigs", "3", "1")), 1),
+        ((("Download%2Fuiu-obtainium-copy", "3", "3"),), 1),
+        ((("Download%2Fuiu-obtainium", "3", "1"),), 1),
+        ((), 1),
+    ],
+)
+def test_obtainium_backup_checks_its_local_tree_before_tapping(trees, expected):
+    app = spec.parse(REPO / "policy/data/obtainium" / recipes.APP_FILE)
+    assert app.recipe is not None
+    step = app.recipe.backup[0].expand(app.recipe.artifact, app.package)
+    assert step.kind == "shell"
+    grants = "\n".join(
+        f"    UriPermission{{1 content://com.android.externalstorage.documents/tree/"
+        f"primary%3A{tree} [user 0]}}:\n"
+        f"      targetUserId=0 sourcePkg=com.android.externalstorage targetPkg={app.package}\n"
+        f"      mode=0x{mode} owned=0x0 global=0x0 persistable=0x3 persisted=0x{persisted}"
+        for tree, mode, persisted in trees
+    )
+    result = subprocess.run(
+        [
+            "sh",
+            "-c",
+            'dump=$1; dumpsys() { printf "%s\\n" "$dump"; }; ' + step.command,
+            "sh",
+            grants,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
 
 
 def test_private_list_is_loaded_from_the_private_tree(tmp_path):

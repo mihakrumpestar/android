@@ -6,6 +6,8 @@ Apps and settings every phone gets. Debloat the stock phone first, see [Debloat]
 
 Obtainium is the only app store; its export is the app list. `task ui-backup -- --app dev.imranr.obtainium` stores it in `policy/data/obtainium/obtainium.json`, dropping versions, changelogs, timestamps and asset lists and ordering apps by package id; Obtainium refills the rest on its next check. `task ui-restore -- --app dev.imranr.obtainium` brings it back, and each app installs from it.
 
+Use the repo task for backups. In Obtainium's **Settings → Import/export**, turn off **Automatically export on changes** and set **Include settings: All**. [Android blocks Obtainium from selecting Downloads itself](https://developer.android.com/about/versions/11/privacy/storage#document-access-restrictions). The walk requires an unsynced `uiu-obtainium` subfolder in Downloads and deletes its temporary export after copying it. Leave the walk blocked if you don't want a subfolder.
+
 Fresh phone: enable USB debugging, attach the cable, run `task init`. It reads `policy/init.txt`, installs Shizuku-Next and Obtainium, verifies each APK, and starts Shizuku's server over USB so Obtainium installs every app through it. Keep the cable until it prints `started`.
 
 ```sh
@@ -97,7 +99,11 @@ A walk is Python built with `uiu.dsl`, and the module-level `APP` is the whole c
 
 Two trees: most recipes are public policy, while an export describes one person's phone. The private tree is `--secrets`, `ANDROID_SECRETS_DIR` or `./secrets`, in that order, and is its own git repository; a private app keeps `<app>/app.py` there in plaintext, and the store reads both trees.
 
-Every private export is a SOPS envelope encrypted to one age key in the binary store, so plaintext returns byte for byte; `uiu` decrypts in memory and encrypts on write. The key is `SOPS_AGE_KEY` in `secretspec.toml` (system keyring; `secretspec set SOPS_AGE_KEY` once per machine). A missing key stops any command that needs an encrypted file; it is the only copy, so back it up offline and see `secrets/README.md`.
+`task ui-backup` encrypts private exports as SOPS binary envelopes using only the public age recipient in the private tree's `.sops.yaml`. Its SHA-256 is of the saved file, not the decrypted app state. Keep selector lists as plaintext policy in the private tree so a backup can split the export without a key.
+
+Verification and restore decrypt private exports in memory and need the private `SOPS_AGE_KEY` from `secretspec.toml` (system keyring; `secretspec set SOPS_AGE_KEY` once per machine). Back up that key offline; see `secrets/README.md`.
+
+The runner refuses to overwrite a file already on the phone and removes device files it can attribute to the current walk, even if the walk fails. If it cannot confirm cleanup, the command fails instead of reporting success.
 
 App files, selector lists and undo copies under `.state/ui/<package>/` (pre-restore export at 0600) stay plaintext and must not be synced or committed.
 

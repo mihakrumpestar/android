@@ -10,17 +10,40 @@ screen) plus a pull, so a wait-then-tap pair is one read rather than two.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
-from pathlib import Path
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
 from . import artifacts, split, vault
 from .device import DeviceError, UiDevice, first_line
 from .recipe import Recipe, Step
 from .tree import Node, Selector, TreeError, hit_target, parse_dump, resolve
+
+_DEVICE_ROOT = "/sdcard"
+_DEVICE_NAME = re.compile(r"[A-Za-z0-9._ -]+")
+_DEVICE_GLOB = re.compile(r"(?:[A-Za-z0-9._?*-]|\[[A-Za-z0-9._-]+\])+")
+
+
+@dataclass(frozen=True)
+class _DeviceEntry:
+    mode: int
+    modified: int
+
+
+@dataclass
+class _NewestExport:
+    baseline: set[str]
+    claimed: str | None = None
+    # Do not retry attribution after a successful cleanup or an unsafe result.
+    finished: bool = False
 
 
 def selector_of(step: Step) -> Selector:
@@ -48,51 +71,81 @@ class StepError(RuntimeError):
 def run(device: UiDevice, recipe: Recipe, steps: list[Step], trace: bool = False) -> None:
     """Execute steps in order.
 
-    A run starts from the app's own root screen: the package is stopped first,
-    because a resumed app lands on whatever page the last run left open. Device
-    files the run will read or write are removed before it starts and again when
-    it ends, so a stale export cannot be pulled as if fresh and the next run
-    starts without leftovers of its own.
+    Preflight the paths before force-stopping the app: exact paths must be
+    absent, and a newest glob can only contribute a file that appears later.
     """
     worker = Runner(device, recipe)
+    paths = worker.reserve_exports(steps)
+    worker.reserve_newest_exports(steps)
     worker.tmp = Path(tempfile.mkdtemp(prefix="uiu-"))
+    failure: BaseException | None = None
     try:
-        if worker.has_newest(steps):
-            # Read before any step can write an export, so "newer than this run"
-            # is measured on the phone's own clock.
-            worker.started = device.device_clock()
         device.force_stop(recipe.package)
         device.wait_gone(recipe.package)
-        worker.clear_exports(steps)
-        try:
-            for position, step in enumerate(steps):
-                step = step.expand(recipe.artifact, recipe.package)
-                began = time.monotonic()
-                try:
-                    worker.step(step)
-                except Exception as error:
-                    raise StepError(position, step, error) from error
-                if trace:
-                    elapsed = time.monotonic() - began
-                    print(
-                        f"trace {position + 1:2d} {step.kind:<7} {elapsed:6.2f}s {step.summary()}",
-                        file=sys.stderr,
-                    )
-        finally:
-            worker.clear_exports(steps, strict=False)
+        for position, step in enumerate(steps):
+            step = step.expand(recipe.artifact, recipe.package)
+            began = time.monotonic()
+            try:
+                worker.step(step)
+            except Exception as error:
+                raise StepError(position, step, error) from error
+            if trace:
+                elapsed = time.monotonic() - began
+                print(
+                    f"trace {position + 1:2d} {step.kind:<7} {elapsed:6.2f}s {step.summary()}",
+                    file=sys.stderr,
+                )
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        shutil.rmtree(worker.tmp, ignore_errors=True)
+        try:
+            worker.clear_exports(paths)
+        except DeviceError as cleanup:
+            if failure is not None:
+                raise cleanup from failure
+            raise
+        finally:
+            shutil.rmtree(worker.tmp, ignore_errors=True)
+
+
+def _walk_steps(steps: Iterable[Step]) -> Iterator[Step]:
+    for step in steps:
+        yield step
+        if step.kind == "if_absent":
+            yield from _walk_steps(step.steps)
+
+
+def _exact_device_file(path: str) -> bool:
+    root = _DEVICE_ROOT + "/"
+    return path.startswith(root) and all(
+        name not in (".", "..") and _DEVICE_NAME.fullmatch(name)
+        for name in path[len(root) :].split("/")
+    )
+
+
+def _newest_parts(pattern: str) -> tuple[str, str]:
+    directory, _, basename = pattern.rpartition("/")
+    if (
+        (directory != _DEVICE_ROOT and not _exact_device_file(directory))
+        or basename in (".", "..")
+        or not _DEVICE_GLOB.fullmatch(basename)
+    ):
+        raise DeviceError(
+            f"newest export {pattern!r} needs a literal directory and safe basename glob"
+            f" under {_DEVICE_ROOT}"
+        )
+    return directory, basename
 
 
 def export_paths(steps: list[Step], recipe: Recipe) -> list[str]:
     """The device paths a run reads or writes.
 
-    A newest pull is skipped: its source is the app's own backup folder, which
-    must not be deleted.
+    A newest pull is skipped: only a single new file in its folder can be
+    attributed to the run, not the glob or files already there.
     """
     paths = []
-    for step in steps:
-        step = step.expand(recipe.artifact, recipe.package)
+    for step in _walk_steps(step.expand(recipe.artifact, recipe.package) for step in steps):
         if step.kind == "pull" and not step.newest:
             paths.append(step.source)
         elif step.kind == "push":
@@ -131,15 +184,10 @@ class Runner:
         self.tmp: Path | None = None
         # The phone's clock when the run began, in seconds.
         self.started: int = 0
+        self._newest: dict[str, _NewestExport] = {}
         self._pulls: int = 0
         self._nodes: list[Node] | None = None
         self._body: str | None = None
-
-    def has_newest(self, steps: list[Step]) -> bool:
-        return any(
-            step.expand(self.recipe.artifact, self.recipe.package).kind == "pull" and step.newest
-            for step in steps
-        )
 
     def stale(self) -> None:
         """Drop the cached dump after anything that can change the screen."""
@@ -157,16 +205,159 @@ class Runner:
         self._nodes, self._body = nodes, body
         return nodes, body
 
-    def clear_exports(self, steps: list[Step], strict: bool = True) -> None:
-        for path in export_paths(steps, self.recipe):
-            if not path.startswith("/sdcard/") or ".." in path:
-                error = DeviceError(f'export path "{path}" is not under /sdcard')
-                if strict:
-                    raise error
+    def reserve_exports(self, steps: list[Step]) -> list[str]:
+        """Check all fixed paths before starting, without touching an existing entry."""
+        paths = list(dict.fromkeys(export_paths(steps, self.recipe)))
+        for path in paths:
+            if not _exact_device_file(path):
+                raise DeviceError(f'export path "{path}" is not an exact file under {_DEVICE_ROOT}')
+        for path in paths:
+            if self.device_entry(path) is not None:
+                raise DeviceError(
+                    f"device export path {path} already exists; move it before running"
+                )
+        return paths
+
+    def device_entry(self, path: str) -> _DeviceEntry | None:
+        # /sdcard is itself an Android alias. Below it, do not follow a link
+        # or descend through a non-directory, even for an apparently absent leaf.
+        for parent in reversed(PurePosixPath(path).parents):
+            directory = str(parent)
+            if directory in ("/", _DEVICE_ROOT):
                 continue
-            result = self.device.shell(["rm", "-f", path])
-            if strict and not result.ok:
-                raise DeviceError(f"removing {path}: {result.output.strip()}")
+            entry = self._device_lstat(directory)
+            if entry is None:
+                return None
+            if not stat.S_ISDIR(entry.mode):
+                raise DeviceError(f"device path parent {directory} is not a real directory")
+        return self._device_lstat(path)
+
+    def _device_lstat(self, path: str) -> _DeviceEntry | None:
+        # Unlike `test -e`, stat without -L sees dangling symlinks and reports
+        # lookup errors. Only ENOENT from stat can establish absence.
+        result = self.device.shell(["env", "LC_ALL=C", "stat", "-c", "%f %Y", "--", path])
+        output = result.output.strip()
+        if result.ok and (match := re.fullmatch(r"([a-fA-F0-9]+) (-?[0-9]+)", output)):
+            return _DeviceEntry(int(match[1], 16), int(match[2]))
+        absent = (f"stat: {path}", f"stat: '{path}'")
+        if not result.ok and any(
+            output == prefix + ": No such file or directory" for prefix in absent
+        ):
+            return None
+        detail = output or f"stat exited {result.code} without a file record"
+        raise DeviceError(f"checking device path {path}: {detail}")
+
+    def remove_export(self, path: str) -> None:
+        if not _exact_device_file(path):
+            raise DeviceError(f"not an exact file under {_DEVICE_ROOT}")
+        entry = self.device_entry(path)
+        if entry is None:
+            return
+        if not stat.S_ISREG(entry.mode):
+            raise DeviceError("refusing to remove a non-regular file")
+        result = self.device.shell(["rm", "-f", "--", path])
+        if not result.ok:
+            raise DeviceError(result.output.strip() or f"rm exited {result.code}")
+        if self.device_entry(path) is not None:
+            raise DeviceError("still exists after rm")
+
+    def clear_exports(self, paths: list[str]) -> None:
+        failures = []
+        pending = [pattern for pattern, watch in self._newest.items() if not watch.finished]
+        for targets, remove in ((paths, self.remove_export), (pending, self.remove_newest_export)):
+            for path in targets:
+                try:
+                    remove(path)
+                except (DeviceError, KeyboardInterrupt) as error:
+                    failures.append(f"{path}: {str(error) or 'cleanup interrupted'}")
+        if failures:
+            raise DeviceError("device file cleanup failed: " + "; ".join(failures))
+
+    def reserve_newest_exports(self, steps: list[Step]) -> None:
+        patterns = []
+        for step in _walk_steps(
+            step.expand(self.recipe.artifact, self.recipe.package) for step in steps
+        ):
+            if step.kind == "pull" and step.newest:
+                _newest_parts(step.source)
+                if step.source in patterns:
+                    raise DeviceError(f"newest export glob {step.source} is used twice in one walk")
+                patterns.append(step.source)
+        if patterns:
+            self.started = self.device.device_clock()
+            self._newest = {
+                pattern: _NewestExport(self._newest_matches(pattern)) for pattern in patterns
+            }
+
+    def _newest_matches(self, pattern: str) -> set[str]:
+        directory, basename = _newest_parts(pattern)
+        command = ["find"]
+        if directory == _DEVICE_ROOT:
+            # /sdcard is a symlink on Android; follow only this starting alias.
+            command.append("-H")
+        else:
+            entry = self.device_entry(directory)
+            if entry is None:
+                return set()
+            if not stat.S_ISDIR(entry.mode):
+                raise DeviceError(f"newest export directory {directory} is not a real directory")
+        result = self.device.shell(
+            [*command, directory, "-mindepth", "1", "-maxdepth", "1", "-name", basename, "-print0"]
+        )
+        if not result.ok:
+            raise DeviceError(f"listing {pattern}: {result.output.strip() or result.code}")
+        if not result.output:
+            return set()
+        paths = set(result.output.split("\0")[:-1])
+        if not result.output.endswith("\0") or any(
+            path.rpartition("/")[0] != directory
+            or not fnmatchcase(path.rpartition("/")[2], basename)
+            for path in paths
+        ):
+            raise DeviceError(f"unexpected listing for newest export {pattern}")
+        return paths
+
+    def _owned_newest(self, pattern: str) -> str | None:
+        watch = self._newest.get(pattern)
+        if watch is None or watch.finished:
+            raise DeviceError(f"newest export {pattern} is not reserved")
+        try:
+            new = self._newest_matches(pattern) - watch.baseline
+            if len(new) > 1:
+                raise DeviceError(f"multiple new files match {pattern}; leaving them untouched")
+            if not new:
+                if watch.claimed is not None and self.device_entry(watch.claimed) is not None:
+                    raise DeviceError(f"cannot confirm that {watch.claimed} is gone")
+                return None
+            path = next(iter(new))
+            if not _exact_device_file(path) or (
+                watch.claimed is not None and path != watch.claimed
+            ):
+                raise DeviceError(f"cannot attribute newest export {path} to this run")
+            entry = self.device_entry(path)
+            if entry is None:
+                return None
+            if not stat.S_ISREG(entry.mode):
+                raise DeviceError(f"newest export {path} is not a regular file")
+            if entry.modified < self.started:
+                if watch.claimed is not None:
+                    raise DeviceError(f"newest export {path} no longer matches its attribution")
+                return None
+            watch.claimed = path
+            return path
+        except DeviceError:
+            watch.finished = True
+            raise
+
+    def remove_newest_export(self, pattern: str) -> None:
+        path = self._owned_newest(pattern)
+        try:
+            if path is not None:
+                self.remove_export(path)
+        except DeviceError:
+            self._newest[pattern].finished = True
+            raise
+        self._newest[pattern].finished = True
 
     def step(self, step: Step) -> None:
         handler = getattr(self, "_" + step.kind, None)
@@ -346,6 +537,11 @@ class Runner:
         self._pulls += 1
         staged = self.staging() / f"{self._pulls}-{final.name}"
         self.fetch(remote, staged)
+        if step.newest:
+            try:
+                self.remove_newest_export(step.source)
+            except DeviceError as error:
+                raise DeviceError(f"device file cleanup failed: {error}") from error
         body = staged.read_bytes()
         if self.recipe.redact:
             body = artifacts.redact(body, self.recipe.redact)
@@ -586,26 +782,13 @@ class Runner:
             time.sleep(0.15)
 
     def newest(self, pattern: str) -> str:
-        """Wait for the file this run produced and return the most recent match.
-
-        The app writes a timestamped name, so the run's own export is the one
-        whose mtime is at or after the run started. An older export from a
-        previous run is left alone and ignored.
-        """
+        """Wait for the one fresh, previously absent file this run may claim."""
         deadline = time.monotonic() + 30
-        command = "stat -c '%Y %n' " + pattern + " 2>/dev/null | sort -n | tail -1"
         while True:
-            result = self.device.shell(command)
-            if result.ok:
-                fields = result.output.strip().split(" ", 1)
-                if len(fields) == 2 and fields[0].isdigit() and int(fields[0]) >= self.started:
-                    path = fields[1]
-                    if not path.startswith("/sdcard/"):
-                        raise DeviceError(
-                            f'{pattern} resolved to "{path}", which is not under /sdcard'
-                        )
-                    self.await_ready(path, deadline)
-                    return path
+            path = self._owned_newest(pattern)
+            if path is not None:
+                self.await_ready(path, deadline)
+                return path
             if time.monotonic() > deadline:
                 raise DeviceError(f"no file matching {pattern} appeared within 30s")
             time.sleep(0.25)

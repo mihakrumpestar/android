@@ -113,13 +113,13 @@ class Store:
             apps.append(app)
         return apps, errors
 
-    def load(self, package: str) -> App:
+    def load(self, package: str, *, decrypt_selectors: bool = True) -> App:
         """Find an app by package id, which lives inside the file.
 
         An app file that does not parse is fatal here, because the duplicate
         check is only sound when every file was read. The selectors are loaded
         here, the one place a recipe is about to run, so `all` can list the
-        tree without the key.
+        tree without the key. Backup requires plaintext selector policy.
         """
         if not valid_package(package or ""):
             raise StoreError(f"not a package name: {package!r}")
@@ -141,7 +141,7 @@ class Store:
         found = matching[0]
         if found.recipe is None:
             return found
-        return replace(found, recipe=load_private(found.recipe))
+        return replace(found, recipe=load_private(found.recipe, decrypt=decrypt_selectors))
 
     def state_of(self, app: App) -> str:
         """One word for `uiu list`: what exists beside the app file right now.

@@ -18,21 +18,20 @@ import os
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import secretspec
 
 if TYPE_CHECKING:
     from .recipe import Recipe
 
-REASON = "uiu reads and writes the encrypted private tree"
+REASON = "uiu reads the encrypted private tree"
 
 _KEY = "SOPS_AGE_KEY"
 _CONFIG = ".sops.yaml"
 _TIMEOUT = 120
 _TAIL_LINES = 5
 _TAIL_CHARS = 400
-_CANNOT_OPEN = f"the envelope does not open with {_KEY}; check .sops.yaml and the key"
 
 
 class VaultError(RuntimeError):
@@ -46,26 +45,49 @@ def encrypted(body: bytes) -> bool:
     metadata beside it. Checking the shape, never the content, is what tells a
     committed plaintext file from an encrypted one during migration.
     """
+    return _envelope_metadata(body) is not None
+
+
+def _envelope_metadata(body: bytes) -> dict[str, Any] | None:
     if not body.lstrip().startswith(b"{"):
-        return False
+        return None
     try:
         raw = json.loads(body)
     except ValueError:
-        return False
+        return None
     if not isinstance(raw, dict):
-        return False
+        return None
     data = raw.get("data")
     sops = raw.get("sops")
     if not isinstance(data, str) or not data.startswith("ENC["):
-        return False
+        return None
     if not isinstance(sops, dict):
-        return False
+        return None
     mac = sops.get("mac")
-    return isinstance(mac, str) and mac.startswith("ENC[")
+    return sops if isinstance(mac, str) and mac.startswith("ENC[") else None
+
+
+def _has_age_recipient(metadata: dict[str, Any]) -> bool:
+    """Whether SOPS addressed the envelope to age in a flat or grouped rule."""
+    groups = metadata.get("key_groups", [metadata])
+    if not isinstance(groups, list):
+        return False
+    for group in groups:
+        age = group.get("age") if isinstance(group, dict) else None
+        if isinstance(age, list) and any(
+            isinstance(key, dict)
+            and isinstance(key.get("recipient"), str)
+            and key["recipient"].strip()
+            and isinstance(key.get("enc"), str)
+            and key["enc"].startswith("-----BEGIN AGE ENCRYPTED FILE-----\n")
+            for key in age
+        ):
+            return True
+    return False
 
 
 class Vault:
-    """One private root, and the age identity that opens it.
+    """One private root with a public encryption config and a lazy decryption identity.
 
     A path is covered when it resolves under `root`. `verify` runs its export
     into a temporary directory and re-points the recipe there, so those files
@@ -82,10 +104,10 @@ class Vault:
     ) -> None:
         self.root: Path = Path(root).resolve()
         self.manifest: Path = Path(manifest) if manifest is not None else _default_manifest()
-        # Neither the identity nor sops runs until a covered byte has to be
-        # encrypted or decrypted, so listing apps never touches the keyring.
+        # Only a covered read resolves the identity, so listing and writing
+        # never touch the keyring.
         self.identity: Callable[[], str] = identity if identity is not None else self._from_manifest
-        self.run: Callable[[Sequence[str], bytes], bytes] = run if run is not None else self._sops
+        self.run = run
         self._age: str | None = None
 
     def covers(self, path: Path) -> bool:
@@ -102,7 +124,7 @@ class Vault:
         if not self.covers(path) or not encrypted(body):
             return body
         try:
-            return self._run(self._decrypt_argv(str(path)), b"")
+            return self._run(self._decrypt_argv(str(path)), b"", identity=self._key())
         except VaultError as error:
             raise VaultError(f"{path}: {error}") from error
 
@@ -110,10 +132,9 @@ class Vault:
         """The bytes to store at `path`: an envelope when the path is covered.
 
         A covered path never receives plaintext, so a sops that reports success
-        without producing an envelope is an error rather than a leak. The
-        envelope is then opened with the same identity before it is returned:
-        an ambient recipient or a stale `.sops.yaml` can address it to a key
-        this vault does not hold.
+        without producing an envelope is an error rather than a leak.
+        The envelope must name an age recipient. Only a read can establish that
+        the trusted `.sops.yaml` named the matching recipient for the identity.
         """
         if not self.covers(path):
             return body
@@ -121,14 +142,11 @@ class Vault:
             envelope = self._run(self._encrypt_argv(path), body)
         except VaultError as error:
             raise VaultError(f"{path}: {error}") from error
-        if not encrypted(envelope):
+        metadata = _envelope_metadata(envelope)
+        if metadata is None:
             raise VaultError(f"{path}: sops did not produce an envelope")
-        try:
-            opened = self._run(self._decrypt_argv("/dev/stdin"), envelope)
-        except VaultError as error:
-            raise VaultError(f"{path}: {_CANNOT_OPEN}") from error
-        if opened != body:
-            raise VaultError(f"{path}: {_CANNOT_OPEN}")
+        if not _has_age_recipient(metadata):
+            raise VaultError(f"{path}: SOPS envelope has no age recipient; check {_CONFIG}")
         return envelope
 
     def _decrypt_argv(self, source: str) -> list[str]:
@@ -158,10 +176,6 @@ class Vault:
             str(path),
             "/dev/stdin",
         ]
-
-    def _run(self, argv: Sequence[str], body: bytes) -> bytes:
-        self._key()
-        return self.run(argv, body)
 
     def _key(self) -> str:
         """The age identity, resolved once and only when a file needs it."""
@@ -193,14 +207,16 @@ class Vault:
             raise VaultError(self._missing("the secret is empty"))
         return value
 
-    def _sops(self, argv: Sequence[str], body: bytes) -> bytes:
+    def _run(self, argv: Sequence[str], body: bytes, *, identity: str | None = None) -> bytes:
+        if self.run is not None:
+            return self.run(argv, body)
         command = ["sops", *argv]
         try:
             result = subprocess.run(
                 command,
                 input=body,
                 capture_output=True,
-                env=_child_environment(self._key()),
+                env=_child_environment(identity),
                 timeout=_TIMEOUT,
                 check=False,
             )
@@ -229,14 +245,15 @@ def _default_manifest() -> Path:
     return Path(os.environ.get("SECRETSPEC_FILE") or "secretspec.toml")
 
 
-def _child_environment(identity: str) -> dict[str, str]:
-    """The parent environment without any SOPS variable, plus the identity.
+def _child_environment(identity: str | None) -> dict[str, str]:
+    """The parent environment without SOPS variables, plus the identity on read.
 
     An ambient `SOPS_AGE_RECIPIENTS` outranks `.sops.yaml`, so inheriting it
     would address a fresh envelope to a recipient this vault cannot open.
     """
-    env = {name: value for name, value in os.environ.items() if not name.startswith("SOPS_")}
-    env[_KEY] = identity
+    env = {name: os.environ[name] for name in os.environ if not name.startswith("SOPS_")}
+    if identity is not None:
+        env[_KEY] = identity
     return env
 
 

@@ -1,6 +1,6 @@
 """Yam Launcher: the home screen, and the role that makes it one."""
 
-from uiu.dsl import app, key, pull, push, scroll, sleep, tap, type_text, wait
+from uiu.dsl import app, clear, key, pull, push, scroll, sleep, tap, type_text, wait
 
 APP = app(
     package="eu.ottop.yamlauncher",
@@ -16,12 +16,15 @@ APP = app(
         scroll("down", times=2),
         wait(text="Backup"),
         tap(text="Backup"),
+        # Always save where the runner can verify removal of the temporary file.
         wait(desc="Show roots"),
-        key("KEYCODE_ESCAPE"),
+        tap(desc="Show roots"),
+        wait(text="Downloads"),
+        tap(text="Downloads"),
         wait(id="android:id/title", class_name="android.widget.EditText"),
+        clear(id="android:id/title", class_name="android.widget.EditText"),
         type_text("{{artifact}}", id="android:id/title", class_name="android.widget.EditText"),
-        key("KEYCODE_ESCAPE"),
-        wait(id="android:id/title", text_contains="{{artifact}}"),
+        wait(text="{{artifact}}", id="android:id/title", class_name="android.widget.EditText"),
         tap(id="android:id/button1"),
         pull("/sdcard/Download/{{artifact}}", "{{artifact}}"),
     ],

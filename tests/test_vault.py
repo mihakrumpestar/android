@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,9 +12,10 @@ from types import SimpleNamespace
 from typing import NoReturn
 
 import pytest
-from support import ENVELOPE, VALID, recipe_from
+from support import ENVELOPE, VALID, FakeDevice, app_file, recipe_from, xml_screen
 
 from uiu import artifacts, commands, vault
+from uiu.store import Store
 from uiu.vault import Vault, VaultError, encrypted
 
 KEY = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
@@ -34,17 +38,6 @@ def recorder(result: bytes):
     def run(argv, body):
         calls.append((list(argv), body))
         return result
-
-    return run, calls
-
-
-def writer(plaintext: bytes, envelope: bytes = ENVELOPE):
-    """A `run` seam that encrypts to `envelope` and opens that envelope."""
-    calls: list[tuple[list[str], bytes]] = []
-
-    def run(argv, body):
-        calls.append((list(argv), body))
-        return envelope if "encrypt" in argv else plaintext
 
     return run, calls
 
@@ -122,11 +115,11 @@ def test_read_decrypts_a_covered_envelope(tmp_path):
     ]
 
 
-def test_write_returns_an_envelope_for_a_covered_path(tmp_path):
+def test_write_returns_an_envelope_without_resolving_an_identity(tmp_path):
     root = tmp_path / "secrets"
     path = root / "demo" / "demo.json"
-    run, calls = writer(b'{"keep": 1}')
-    subject = Vault(root, manifest=tmp_path / "secretspec.toml", identity=lambda: KEY, run=run)
+    run, calls = recorder(ENVELOPE)
+    subject = Vault(root, identity=refuse, run=run)
 
     assert subject.write(path, b'{"keep": 1}') == ENVELOPE
     assert calls == [
@@ -144,18 +137,7 @@ def test_write_returns_an_envelope_for_a_covered_path(tmp_path):
                 "/dev/stdin",
             ],
             b'{"keep": 1}',
-        ),
-        (
-            [
-                "decrypt",
-                "--input-type",
-                "binary",
-                "--output-type",
-                "binary",
-                "/dev/stdin",
-            ],
-            ENVELOPE,
-        ),
+        )
     ]
 
 
@@ -168,38 +150,22 @@ def test_write_passes_bytes_through_outside_the_root(tmp_path):
 def test_write_refuses_plaintext_from_a_run_that_did_not_encrypt(tmp_path):
     root = tmp_path / "secrets"
     run, _ = recorder(b'{"keep": 1}')
-    subject = Vault(root, identity=lambda: KEY, run=run)
+    subject = Vault(root, identity=refuse, run=run)
 
     with pytest.raises(VaultError, match="did not produce an envelope"):
         subject.write(root / "demo.json", b'{"keep": 1}')
 
 
-def test_write_refuses_an_envelope_that_does_not_open_with_the_key(tmp_path):
+@pytest.mark.parametrize("age", [[], [{"recipient": "age1test-recipient", "enc": "plaintext"}]])
+def test_write_refuses_an_envelope_without_an_age_recipient_stanza(tmp_path, age):
     root = tmp_path / "secrets"
     path = root / "demo.json"
+    envelope = json.loads(ENVELOPE)
+    envelope["sops"]["age"] = age
+    run, _ = recorder(json.dumps(envelope).encode())
+    subject = Vault(root, identity=refuse, run=run)
 
-    def run(argv, body):
-        if "encrypt" in argv:
-            return ENVELOPE
-        raise VaultError("sops exited 128: Recovery failed because no master key was able")
-
-    subject = Vault(root, manifest=tmp_path / "secretspec.toml", identity=lambda: KEY, run=run)
-
-    with pytest.raises(VaultError, match="does not open with SOPS_AGE_KEY") as caught:
-        subject.write(path, b'{"keep": 1}')
-    assert str(path) in str(caught.value)
-
-
-def test_write_refuses_an_envelope_that_opens_to_other_bytes(tmp_path):
-    root = tmp_path / "secrets"
-    path = root / "demo.json"
-
-    def run(argv, body):
-        return ENVELOPE if "encrypt" in argv else b'{"keep": 2}'
-
-    subject = Vault(root, manifest=tmp_path / "secretspec.toml", identity=lambda: KEY, run=run)
-
-    with pytest.raises(VaultError, match="does not open with SOPS_AGE_KEY") as caught:
+    with pytest.raises(VaultError, match=r"no age recipient; check \.sops\.yaml") as caught:
         subject.write(path, b'{"keep": 1}')
     assert str(path) in str(caught.value)
 
@@ -220,8 +186,6 @@ def test_a_broken_identity_names_the_secretspec_command(tmp_path):
         subject.read(path)
     assert str(manifest) in str(caught.value)
     assert str(path) in str(caught.value)
-    with pytest.raises(VaultError, match="secretspec set SOPS_AGE_KEY"):
-        subject.write(root / "other.json", b"{}")
 
 
 def test_a_failing_sops_names_the_file_and_does_not_blame_the_key(tmp_path):
@@ -300,6 +264,27 @@ def test_the_child_environment_carries_only_the_resolved_identity(tmp_path, monk
     assert seen[0]["SOPS_AGE_KEY"] == KEY
 
 
+def test_encryption_strips_every_sops_variable_from_the_child_environment(tmp_path, monkeypatch):
+    root = tmp_path / "secrets"
+    path = root / "demo.json"
+    monkeypatch.setenv("SOPS_CONFIG", str(tmp_path / "foreign.yaml"))
+    monkeypatch.setenv("SOPS_AGE_RECIPIENTS", "not-a-recipient")
+    monkeypatch.setenv("SOPS_AGE_KEY", "not-an-identity")
+    monkeypatch.setenv("SOPS_AGE_KEY_FILE", str(tmp_path / "foreign-identity"))
+    monkeypatch.setenv("SOPS_AGE_KEY_CMD", "never-run-this-command")
+    seen: list[dict[str, str]] = []
+
+    def run(command, **kwargs):
+        seen.append(kwargs["env"])
+        return subprocess.CompletedProcess(command, 0, ENVELOPE, b"")
+
+    monkeypatch.setattr(vault.subprocess, "run", run)
+
+    assert Vault(root, identity=refuse).write(path, b"export") == ENVELOPE
+    assert len(seen) == 1
+    assert not any(name.startswith("SOPS_") for name in seen[0])
+
+
 def test_a_failing_sops_keeps_the_end_of_its_error(tmp_path, monkeypatch):
     root = tmp_path / "secrets"
     root.mkdir()
@@ -350,6 +335,61 @@ def test_a_failing_sops_caps_its_error_tail(tmp_path, monkeypatch):
     message = str(caught.value)
     assert message.endswith("y" * 400)
     assert "y" * 401 not in message
+
+
+@pytest.mark.skipif(shutil.which("sops") is None, reason="the sops binary is not on PATH")
+@pytest.mark.parametrize("split", [False, True], ids=["sealed-export", "public-and-sealed"])
+def test_backup_uses_only_the_configured_public_recipient(tmp_path, monkeypatch, split):
+    root = tmp_path / "secrets"
+    private = root / "demo"
+    private.mkdir(parents=True)
+    (root / ".sops.yaml").write_text(
+        f"creation_rules:\n  - path_regex: 'demo/demo(\\.private)?\\.json$'\n    age: {SOPS_RECIPIENT}\n"
+    )
+    apps = tmp_path / "policy" / "data"
+    public = apps / "demo"
+    public.mkdir(parents=True)
+    recipe = {**VALID, "volatile": ["exportedAt"]}
+    if split:
+        recipe["private"] = "selectors.json"
+        (private / "selectors.json").write_text('["settings.token"]')
+    (public / "app.py").write_text(app_file(recipe))
+
+    def refuse_secret(**_kwargs):
+        pytest.fail("backup tried to resolve the private age identity")
+
+    monkeypatch.setattr(vault.secretspec, "resolve", refuse_secret)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("SOPS_AGE_RECIPIENTS", "not-a-recipient")
+    monkeypatch.setenv("SOPS_AGE_KEY", "not-an-identity")
+    store = Store(apps=apps, secrets=root)
+    fake = FakeDevice(xml_screen())
+    exported = {"exportedAt": 5, "settings": {"token": "private value", "keep": 1}}
+    fake.pull_body = artifacts.dumps(exported)
+    out = io.StringIO()
+
+    assert commands.backup(store, "com.example.demo", None, out=out, device=fake) == 0
+
+    stored = (public if split else private) / "demo.json"
+    digest = hashlib.sha256(stored.read_bytes()).hexdigest()
+    assert out.getvalue() == f"artifact {stored}\nsha256   {digest}\n"
+    sealed = private / "demo.private.json" if split else stored
+    envelope = sealed.read_bytes()
+    assert encrypted(envelope)
+    assert json.loads(envelope)["sops"]["age"][0]["recipient"] == SOPS_RECIPIENT
+
+    # Only the test reader has the disposable identity; the backup did not.
+    opened = Vault(root, identity=lambda: SOPS_IDENTITY).read(sealed)
+    if split:
+        assert json.loads(stored.read_bytes()) == {
+            "exportedAt": 5,
+            "settings": {"token": "", "keep": 1},
+        }
+        assert json.loads(opened) == {"settings": {"token": "private value"}}
+        assert (private / "selectors.json").read_text() == '["settings.token"]'
+    else:
+        assert opened == fake.pull_body
 
 
 @pytest.mark.skipif(shutil.which("sops") is None, reason="the sops binary is not on PATH")

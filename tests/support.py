@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import stat
 from collections.abc import Callable, Sequence
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +23,15 @@ REPO = Path(__file__).resolve().parent.parent
 ENVELOPE = json.dumps(
     {
         "data": "ENC[AES256_GCM,data:YWJj,iv:Zm9v,tag:YmFy,type:str]",
-        "sops": {"mac": "ENC[AES256_GCM,data:bWFj,iv:Zm9v,tag:YmFy,type:str]"},
+        "sops": {
+            "age": [
+                {
+                    "recipient": "age1test-recipient",
+                    "enc": "-----BEGIN AGE ENCRYPTED FILE-----\nfake\n-----END AGE ENCRYPTED FILE-----\n",
+                }
+            ],
+            "mac": "ENC[AES256_GCM,data:bWFj,iv:Zm9v,tag:YmFy,type:str]",
+        },
     }
 ).encode()
 
@@ -183,6 +193,8 @@ class FakeDevice:
         self.pull_body: bytes | None = None
         self.pull_bodies: list[bytes] | None = None
         self.sizes: dict[str, int] = {}
+        self.remote_modes = {"/sdcard/Download": stat.S_IFDIR | 0o755}
+        self.remote_times: dict[str, int] = {}
         self.unlocks = 0
 
     def dump(self) -> str:
@@ -210,7 +222,9 @@ class FakeDevice:
 
     def push(self, local: Path, remote: str) -> None:
         self.pushes.append((Path(local), remote))
-        self.pushed.append((remote, Path(local).read_bytes()))
+        body = Path(local).read_bytes()
+        self.pushed.append((remote, body))
+        self.sizes[remote] = len(body)
 
     def pull(self, remote: str, local: Path) -> None:
         self.pulls.append((remote, Path(local)))
@@ -229,6 +243,30 @@ class FakeDevice:
                 return answer
         if isinstance(command, list) and command[:2] == ["stat", "-c"]:
             return ShellResult(0, str(self.sizes.get(str(command[-1]), 10)) + "\n")
+        if isinstance(command, list) and command[:5] == ["env", "LC_ALL=C", "stat", "-c", "%f %Y"]:
+            path = command[-1]
+            mode = self.remote_modes.get(path)
+            if mode is None and path in self.sizes:
+                mode = stat.S_IFREG | 0o600
+            if mode is None:
+                return ShellResult(1, f"stat: '{path}': No such file or directory\n")
+            return ShellResult(0, f"{mode:x} {self.remote_times.get(path, self.clock)}\n")
+        if isinstance(command, list) and command[0] == "find":
+            directory = command[command.index("-mindepth") - 1]
+            pattern = command[command.index("-name") + 1]
+            paths = []
+            for path in sorted(self.sizes.keys() | self.remote_modes.keys()):
+                parent, _, name = path.rpartition("/")
+                if parent == directory and fnmatchcase(name, pattern):
+                    paths.append(path + "\0")
+            return ShellResult(0, "".join(paths))
+        if isinstance(command, list) and command[:2] == ["rm", "-f"]:
+            path = command[-1]
+            if stat.S_ISDIR(self.remote_modes.get(path, 0)):
+                return ShellResult(1, f"rm: '{path}': Is a directory\n")
+            self.sizes.pop(path, None)
+            self.remote_modes.pop(path, None)
+            self.remote_times.pop(path, None)
         return ShellResult(0, "")
 
     def force_stop(self, package: str) -> None:

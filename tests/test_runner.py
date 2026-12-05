@@ -11,10 +11,14 @@ import pytest
 from support import ENVELOPE, VALID, FakeDevice, recipe_from, recipe_in, xml_node, xml_screen
 
 from uiu import artifacts, runner, vault
-from uiu.device import ShellResult
+from uiu.device import DeviceError, ShellResult
 from uiu.recipe import Selector, Step
 from uiu.runner import Runner, StepError, export_paths, merge_file, run
 from uiu.vault import Vault, VaultError
+
+_NEWEST_PREFIX = "/sdcard/Download/obtainium-export-"
+_NEWEST_PATTERN = _NEWEST_PREFIX + "????-??-??T??-??-??.[0-9]*[0-9].json"
+_NEWEST_MANUAL = _NEWEST_PREFIX + "2026-12-02T12-30-02.123.json"
 
 
 def test_a_wait_that_matched_pays_for_one_dump():
@@ -122,34 +126,27 @@ def test_clearing_falls_back_to_deletes_and_reports_a_stuck_field():
 
 
 def test_newest_takes_the_match_this_run_produced(tmp_path):
-    fake = FakeDevice(
-        xml_screen(xml_node(text="x")),
-        reply=lambda command: (
-            ShellResult(0, "1500 /sdcard/Download/demo-7.json\n")
-            if isinstance(command, str)
-            else ShellResult(0, "10\n")
-        ),
-    )
+    fake = FakeDevice(xml_screen())
     worker = Runner(fake, recipe_in(tmp_path))
-    worker.started = 1000
+    pattern = "/sdcard/Download/demo-*.json"
+    worker.reserve_newest_exports(newest_backup(pattern))
+    fake.sizes["/sdcard/Download/demo-7.json"] = 10
+    fake.remote_times["/sdcard/Download/demo-7.json"] = 1500
 
-    assert worker.newest("/sdcard/Download/demo-*.json") == "/sdcard/Download/demo-7.json"
+    assert worker.newest(pattern) == "/sdcard/Download/demo-7.json"
 
 
 def test_newest_refuses_a_path_outside_sdcard(tmp_path):
-    fake = FakeDevice(
-        xml_screen(xml_node(text="x")),
-        reply=lambda command: (
-            ShellResult(0, "1500 /data/local/tmp/demo.json\n")
-            if isinstance(command, str)
-            else ShellResult(0, "10\n")
-        ),
-    )
+    fake = FakeDevice(xml_screen())
     worker = Runner(fake, recipe_in(tmp_path))
-    worker.started = 1000
+    pattern = "/sdcard/Download/demo-*.json"
+    worker.reserve_newest_exports(newest_backup(pattern))
+    fake.reply = lambda command: (
+        ShellResult(0, "/data/local/tmp/demo-7.json\0") if command[0] == "find" else None
+    )
 
-    with pytest.raises(Exception, match="not under /sdcard"):
-        worker.newest("/sdcard/Download/demo-*.json")
+    with pytest.raises(DeviceError, match="unexpected listing"):
+        worker.newest(pattern)
 
 
 def test_pull_splits_the_private_half_into_a_private_file(tmp_path):
@@ -246,14 +243,9 @@ def test_publish_writes_envelopes_into_the_private_tree(tmp_path):
     recipe = recipe_in(tmp_path, {**VALID, "private": ["settings.token"]})
     bodies: list[bytes] = []
     destinations: list[str] = []
-    pending: list[bytes] = []
 
     def run(argv, body):
-        # `vault.write` opens every envelope it makes, so the seam answers the
-        # decrypt call with the body it just encrypted.
-        if argv[0] == "decrypt":
-            return pending[-1]
-        pending.append(body)
+        assert "encrypt" in argv
         bodies.append(body)
         destinations.append(argv[-2])
         return ENVELOPE
@@ -273,12 +265,9 @@ def test_publish_writes_envelopes_into_the_private_tree(tmp_path):
 
 def test_publish_renames_the_overlay_before_the_artifact(tmp_path, monkeypatch):
     recipe = recipe_in(tmp_path, {**VALID, "private": ["settings.token"]})
-    pending: list[bytes] = []
 
-    def run(argv, body):
-        if argv[0] == "decrypt":
-            return pending[-1]
-        pending.append(body)
+    def run(argv, _body):
+        assert "encrypt" in argv
         return ENVELOPE
 
     recipe.vault = Vault(tmp_path, identity=lambda: "AGE-SECRET-KEY-1", run=run)
@@ -360,14 +349,9 @@ def test_capture_writes_an_envelope_into_the_private_tree(tmp_path):
     recipe.data_dir = export
     recipe.blob_dir = export
     bodies: list[bytes] = []
-    pending: list[bytes] = []
 
     def run(argv, body):
-        # The envelope is opened again by `vault.write`, so a decrypt answers
-        # with the plaintext that went in.
-        if argv[0] == "decrypt":
-            return pending[-1]
-        pending.append(body)
+        assert "encrypt" in argv
         bodies.append(body)
         return ENVELOPE
 
@@ -446,9 +430,109 @@ def test_run_stops_the_app_and_cleans_the_device_paths(tmp_path):
     run(fake, recipe, steps)
 
     assert fake.stopped == ["com.example.demo"]
-    assert ["rm", "-f", "/sdcard/Download/demo.json"] in fake.shells
+    assert ["rm", "-f", "--", "/sdcard/Download/demo.json"] in fake.shells
+    assert "/sdcard/Download/demo.json" not in fake.sizes
     assert fake.keys == ["KEYCODE_HOME"]
     assert fake.pushes == [(tmp_path / "demo.json", "/sdcard/Download/demo.json")]
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode"),
+    [("pull", stat.S_IFREG), ("pull", stat.S_IFLNK), ("push", stat.S_IFDIR)],
+)
+def test_run_refuses_an_existing_fixed_export_before_the_walk(tmp_path, kind, mode):
+    remote = "/sdcard/Download/demo.json"
+    fake = FakeDevice(xml_screen())
+    fake.remote_modes[remote] = mode
+    recipe = recipe_in(tmp_path)
+    transfer = Step(
+        kind=kind,
+        source=remote if kind == "pull" else "demo.json",
+        target="demo.json" if kind == "pull" else remote,
+    )
+
+    with pytest.raises(DeviceError, match="already exists"):
+        run(fake, recipe, [Step(kind="push", source="demo.json", target="/sdcard/free"), transfer])
+
+    assert fake.remote_modes[remote] == mode
+    assert fake.stopped == fake.launched == fake.pulls == fake.pushes == []
+    assert not any(isinstance(cmd, list) and cmd[0] == "rm" for cmd in fake.shells)
+
+
+@pytest.mark.parametrize(
+    "path", ["/sdcard", "/sdcard/Download/", "/sdcard//demo", "/sdcard/../data/x", "/sdcard/a*"]
+)
+def test_run_validates_nested_fixed_paths_before_the_walk(tmp_path, path):
+    fake = FakeDevice(xml_screen())
+    recipe = recipe_in(tmp_path)
+    nested = Step(
+        kind="if_absent",
+        selector=Selector(text="Skip"),
+        steps=(Step(kind="pull", source=path, target="demo.json"),),
+    )
+
+    with pytest.raises(DeviceError, match="not an exact file under /sdcard"):
+        run(fake, recipe, [*recipe.backup, nested])
+
+    assert fake.stopped == fake.launched == fake.pulls == fake.shells == []
+
+
+@pytest.mark.parametrize("failure", [None, StepError, KeyboardInterrupt])
+def test_run_removes_new_fixed_export_even_if_the_walk_does_not_finish(tmp_path, failure):
+    remote = "/sdcard/Download/demo.json"
+    recipe = recipe_in(tmp_path)
+
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            super().launch(component, clear)
+            self.sizes[remote] = 2
+            if failure is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            if failure is StepError:
+                raise DeviceError("export UI failed after writing")
+
+    fake = ExportingDevice(xml_screen())
+    fake.pull_body = b"{}"
+    if failure is None:
+        run(fake, recipe, recipe.backup)
+        assert recipe.artifact_path().read_bytes() == b"{}"
+    else:
+        with pytest.raises(failure):
+            run(fake, recipe, recipe.backup)
+        assert fake.pulls == []
+
+    assert remote not in fake.sizes
+    assert fake.shells.count(["rm", "-f", "--", remote]) == 1
+
+
+@pytest.mark.parametrize("rm_status", [0, 1], ids=["unremoved", "permission-denied"])
+def test_run_prioritizes_failed_fixed_cleanup_but_still_checks_other_paths(tmp_path, rm_status):
+    remote = "/sdcard/Download/demo.json"
+    other = "/sdcard/Download/other.json"
+    recipe = recipe_in(tmp_path)
+
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            self.sizes.update({remote: 2, other: 2})
+            raise DeviceError("export UI failed after writing")
+
+    def reply(command):
+        if command == ["rm", "-f", "--", remote]:
+            return ShellResult(rm_status, "Permission denied" if rm_status else "")
+        return None
+
+    fake = ExportingDevice(xml_screen(), reply=reply)
+    steps = [*recipe.backup, Step(kind="pull", source=other, target="other.json")]
+
+    with pytest.raises(DeviceError, match="device file cleanup failed") as caught:
+        run(fake, recipe, steps)
+
+    assert remote in str(caught.value)
+    assert ("Permission denied" if rm_status else "still exists after rm") in str(caught.value)
+    assert isinstance(caught.value.__cause__, StepError)
+    assert "export UI failed after writing" in str(caught.value.__cause__)
+    assert remote in fake.sizes
+    assert other not in fake.sizes
 
 
 def test_run_reports_the_step_that_failed(tmp_path):
@@ -459,25 +543,190 @@ def test_run_reports_the_step_that_failed(tmp_path):
         run(fake, recipe, [Step(kind="tap", selector=Selector(desc="Missing"))])
 
 
-def test_run_reads_the_device_clock_only_for_a_newest_pull(tmp_path):
+def test_run_does_not_read_the_device_clock_without_a_newest_pull(tmp_path):
     fake = FakeDevice(xml_screen(xml_node(text="Home")))
     recipe = recipe_in(tmp_path)
     run(fake, recipe, [Step(kind="key", code="KEYCODE_HOME")])
     assert fake.clock_reads == 0
 
+
+def newest_backup(pattern: str = _NEWEST_PATTERN) -> list[Step]:
+    return [
+        Step(kind="launch", component="com.example.demo/.MainActivity"),
+        Step(kind="pull", source=pattern, target="demo.json", newest=True),
+    ]
+
+
+def test_run_cleans_only_the_new_manual_export_before_publishing(tmp_path):
+    old = _NEWEST_PREFIX + "2026-12-01T12-30-02.123.json"
+    auto = _NEWEST_PREFIX + "2026-12-02T12-30-02.123-auto.json"
+    recipe = recipe_in(tmp_path)
+
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            self.sizes.update({_NEWEST_MANUAL: 2, auto: 5})
+            self.remote_times[old] = self.clock + 1
+
     def reply(command):
-        if isinstance(command, str):
-            return ShellResult(0, "1500 /sdcard/Download/demo-7.json\n")
+        if command == ["rm", "-f", "--", _NEWEST_MANUAL]:
+            assert not recipe.artifact_path().exists()
+
+    fake = ExportingDevice(xml_screen(), reply=reply)
+    fake.sizes[old] = 37
+    fake.remote_times[old] = fake.clock - 5
+    fake.pull_body = b"{}"
+
+    run(fake, recipe, newest_backup())
+
+    assert fake.clock_reads == 1
+    assert recipe.artifact_path().read_bytes() == b"{}"
+    assert fake.sizes == {old: 37, auto: 5}
+    assert [path for path, _ in fake.pulls] == [_NEWEST_MANUAL]
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "stale"])
+def test_run_cleans_newest_export_if_the_ui_fails_before_pull(tmp_path, fresh):
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            self.sizes[_NEWEST_MANUAL] = 2
+            self.remote_times[_NEWEST_MANUAL] = self.clock if fresh else self.clock - 1
+            raise DeviceError("UI failed after writing")
+
+    fake = ExportingDevice(xml_screen())
+
+    with pytest.raises(StepError, match="UI failed after writing"):
+        run(fake, recipe_in(tmp_path), newest_backup())
+
+    assert (_NEWEST_MANUAL not in fake.sizes) == fresh
+    assert fake.pulls == []
+
+
+def test_run_cleans_claimed_newest_export_when_the_pull_is_interrupted(tmp_path):
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            self.sizes[_NEWEST_MANUAL] = 2
+
+        def pull(self, remote, local):
+            assert remote == _NEWEST_MANUAL
+            raise KeyboardInterrupt
+
+    fake = ExportingDevice(xml_screen())
+    recipe = recipe_in(tmp_path)
+
+    with pytest.raises(KeyboardInterrupt):
+        run(fake, recipe, newest_backup())
+
+    assert _NEWEST_MANUAL not in fake.sizes
+    assert not recipe.artifact_path().exists()
+
+
+def test_run_does_not_publish_when_newest_cleanup_cannot_verify_absence(tmp_path):
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            self.sizes[_NEWEST_MANUAL] = 2
+
+    def reply(command):
+        if command == ["rm", "-f", "--", _NEWEST_MANUAL]:
+            return ShellResult(0, "")
         return None
 
-    fake = FakeDevice(xml_screen(xml_node(text="Home")), reply=reply)
-    fake.pull_body = b"0123456789"
-    run(
-        fake,
-        recipe,
-        [Step(kind="pull", source="/sdcard/Download/demo-*.json", target="demo.json", newest=True)],
-    )
-    assert fake.clock_reads == 1
+    fake = ExportingDevice(xml_screen(), reply=reply)
+    fake.pull_body = b"{}"
+    recipe = recipe_in(tmp_path)
+
+    with pytest.raises(StepError, match="device file cleanup failed: still exists after rm"):
+        run(fake, recipe, newest_backup())
+
+    assert _NEWEST_MANUAL in fake.sizes
+    assert not recipe.artifact_path().exists()
+
+
+def test_run_does_not_pull_or_remove_a_newest_symlink(tmp_path):
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            self.remote_modes[_NEWEST_MANUAL] = stat.S_IFLNK
+
+    fake = ExportingDevice(xml_screen())
+
+    with pytest.raises(StepError, match="not a regular file"):
+        run(fake, recipe_in(tmp_path), newest_backup())
+
+    assert fake.remote_modes[_NEWEST_MANUAL] == stat.S_IFLNK
+    assert fake.pulls == []
+    assert not any(isinstance(cmd, list) and cmd[0] == "rm" for cmd in fake.shells)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before-pull", "during-pull"])
+def test_run_refuses_ambiguous_newest_matches_without_removing_either(tmp_path, late):
+    other = _NEWEST_PREFIX + "2026-12-02T12-30-03.123.json"
+    recipe = recipe_in(tmp_path)
+
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            self.sizes[_NEWEST_MANUAL] = 2
+            if not late:
+                self.sizes[other] = 4
+
+        def pull(self, remote, local):
+            super().pull(remote, local)
+            self.sizes[other] = 4
+
+    fake = ExportingDevice(xml_screen())
+    fake.pull_body = b"{}"
+
+    with pytest.raises(StepError, match="multiple new files"):
+        run(fake, recipe, newest_backup())
+
+    assert fake.sizes == {_NEWEST_MANUAL: 2, other: 4}
+    assert not recipe.artifact_path().exists()
+    assert not any(isinstance(cmd, list) and cmd[0] == "rm" for cmd in fake.shells)
+
+
+def test_run_does_not_try_to_attribute_newest_again_after_listing_fails(tmp_path):
+    recipe = recipe_in(tmp_path)
+
+    def reply(command):
+        if command[0] == "find" and fake.launched:
+            listing_count = sum(cmd[0] == "find" for cmd in fake.shells)
+            if listing_count == 2:
+                return ShellResult(1, "Permission denied")
+        return None
+
+    class ExportingDevice(FakeDevice):
+        def launch(self, component, clear=False):
+            super().launch(component, clear)
+            self.sizes[_NEWEST_MANUAL] = 2
+
+    fake = ExportingDevice(xml_screen(), reply=reply)
+    fake.pull_body = b"{}"
+
+    with pytest.raises(StepError, match="listing .*Permission denied"):
+        run(fake, recipe, newest_backup())
+
+    assert _NEWEST_MANUAL in fake.sizes
+    assert fake.pulls == []
+    assert not any(isinstance(cmd, list) and cmd[0] == "rm" for cmd in fake.shells)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "/data/local/tmp/demo-*.json",
+        "/sdcard/d*/demo-*.json",
+        "/sdcard/../Download/demo-*.json",
+        "/sdcard/Download/demo-[a.json",
+        "/sdcard/Download/{{artifact}}",
+    ],
+)
+def test_run_rejects_an_invalid_expanded_newest_glob_before_device_mutation(tmp_path, pattern):
+    fake = FakeDevice(xml_screen())
+    recipe = recipe_in(tmp_path).with_artifact("demo;bad-*.json")
+
+    with pytest.raises(DeviceError, match="needs a literal directory and safe basename"):
+        run(fake, recipe, newest_backup(pattern))
+
+    assert fake.clock_reads == 0
+    assert fake.stopped == fake.launched == fake.pulls == fake.shells == []
 
 
 def test_export_paths_skips_a_newest_source(tmp_path):
