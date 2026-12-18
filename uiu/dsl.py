@@ -204,10 +204,11 @@ def _steps(values: Iterable[Any], where: str) -> list[Step]:
     return steps
 
 
-def if_absent(*, steps: Iterable[Any], **selector: Any) -> Step:
+def if_absent(*, steps: Iterable[Any], checked: bool | None = None, **selector: Any) -> Step:
     return _step(
         "if_absent",
         selector=_selector("if_absent", selector),
+        checked=None if checked is None else _flag(checked, "if_absent: checked"),
         steps=tuple(_steps(steps, "if_absent")),
     )
 

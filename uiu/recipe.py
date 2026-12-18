@@ -86,7 +86,7 @@ _ACTION_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "capture": ("name",),
     "clear": ("selector",),
     "ensure": ("checked", "selector"),
-    "if_absent": ("selector", "steps"),
+    "if_absent": ("checked", "selector", "steps"),
     "key": ("code",),
     "launch": ("clear", "component"),
     "pull": ("from", "newest", "to"),

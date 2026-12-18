@@ -388,7 +388,7 @@ class Runner:
         self._press(x, y, step.duration)
 
     def _if_absent(self, step: Step) -> None:
-        """Run the block's steps only when the selector is not on screen.
+        """Run the block if the selector is missing or its checked state differs.
 
         One read decides it. A block that runs leaves the dump for its first
         child, the way a matched `wait` pays one dump for the tap after it, and
@@ -397,10 +397,14 @@ class Runner:
         """
         nodes, _ = self.snapshot()
         try:
-            resolve(nodes, selector_of(step))
+            node = resolve(nodes, selector_of(step))
         except TreeError:
-            for child in step.steps:
-                self.step(child)
+            pass
+        else:
+            if step.checked is None or hit_target(nodes, node).checked == step.checked:
+                return
+        for child in step.steps:
+            self.step(child)
 
     def _press(self, x: int, y: int, duration: int) -> None:
         if duration > 0:

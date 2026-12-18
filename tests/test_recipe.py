@@ -659,13 +659,20 @@ def test_ensure_is_a_valid_step():
     assert step.selector.text == "Dark theme"
 
 
-def test_an_if_absent_block_holds_its_children():
-    step = if_absent(steps=[tap(text="A"), tap(text="B")], text="Missing")
+@pytest.mark.parametrize("checked", [None, True, False])
+def test_an_if_absent_block_holds_its_children(checked):
+    step = if_absent(steps=[tap(text="A"), tap(text="B")], text="Missing", checked=checked)
     validate_step(step)
     assert step.kind == "if_absent"
+    assert step.checked is checked
     assert step.selector is not None
     assert step.selector.text == "Missing"
     assert [child.kind for child in step.steps] == ["tap", "tap"]
+
+
+def test_if_absent_rejects_a_non_boolean_checked_state():
+    with pytest.raises(RecipeError, match="if_absent: checked: true or false"):
+        if_absent(text="Sync", checked="false", steps=[tap(text="Sync")])
 
 
 IF_ABSENT_REJECTIONS = [

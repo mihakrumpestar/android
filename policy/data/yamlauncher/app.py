@@ -19,8 +19,10 @@ APP = app(
         # Always save where the runner can verify removal of the temporary file.
         wait(desc="Show roots"),
         tap(desc="Show roots"),
-        wait(text="Downloads"),
-        tap(text="Downloads"),
+        wait(id="com.google.android.documentsui:id/roots_list"),
+        sleep(1),
+        tap(text="Downloads", id="android:id/title"),
+        wait(id="com.google.android.documentsui:id/roots_list", absent=True),
         wait(id="android:id/title", class_name="android.widget.EditText"),
         clear(id="android:id/title", class_name="android.widget.EditText"),
         type_text("{{artifact}}", id="android:id/title", class_name="android.widget.EditText"),

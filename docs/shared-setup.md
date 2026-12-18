@@ -21,18 +21,12 @@ An app is one directory under `policy/data` with one `app.py`: package id writte
 from uiu.dsl import app
 
 APP = app(
-    package="org.ironfoxoss.ironfox",
-    install={
-        "release": "https://api.github.com/repos/ironfox-oss/IronFox/releases/latest",
-        "checksum": "asset",
-        "assets": {"universal": "IronFox.apk"},
-    },
-    roles={"android.app.role.BROWSER": "IronFox is the browser"},
-    permissions={"android.permission.POST_NOTIFICATIONS": ("granted", "update notices")},
+    package="com.brave.browser",
+    roles={"android.app.role.BROWSER": "Brave is the default browser"},
 )
 ```
 
-The release URL must end in `/releases/latest`; `assets` maps an ABI to a release file with a `universal` fallback; `checksum` is `asset` for the publisher's `.sha256` or `digest` for GitHub's; `start` is optional; no `install` means the app arrives another way. Adding an app is adding a directory.
+For apps installed directly, see [Obtainium's install block](../policy/data/obtainium/app.py). The release URL must end in `/releases/latest`; `assets` maps an ABI to a release file with a `universal` fallback; `checksum` is `asset` for the publisher's `.sha256` or `digest` for GitHub's; `start` is optional. Apps without `install`, such as Brave, arrive another way.
 
 ## Settings
 
@@ -71,11 +65,7 @@ By hand, once per phone; everything else is a command above or a walk (`task ui-
 - **MicroG**: run the self-check.
 - **Orbot**: start it and enable VPN mode.
 - **Aurora Store**: tap **Anonymous** on the splash screen; the status moves from "Requesting new session" to "Verifying new session" and lands on the grid. Nothing is typed.
-- **IronFox**: add-on pages are GeckoViews the engine cannot read, so install two add-ons by hand; open each link inside IronFox, tap **Add to Firefox**, then **Add**:
-  - `https://addons.mozilla.org/android/addon/istilldontcareaboutcookies/`
-  - `https://addons.mozilla.org/android/addon/darkreader/`
-
-  They appear under **Extensions** (in the `⋮` menu and Settings), not "Add-ons"; the install switch and Brave as default search engine are set by the setup walk.
+- **Brave**: choose your autofill provider in Android and finish Brave's first-run prompts. Run `task ui-setup -- --app com.brave.browser` to use Android autofill, turn off password saving, automatic sign-in and usage reports, and enable Aggressive Shields, cookie notice blocking and Night Mode. Brave may restart. The [browser policy](../policy/data/brave/app.py) sets Brave as the default when you apply the profile.
 - **OsmAnd**: restore a `.osf` from the phone-sync folder: map screen > bottom-left menu > Settings > **Import/export** > **Import from file** > pick the `.osf` > tick three rows (**Continue** stays disabled until one is ticked) > **Continue** > **Replace all** > **Restart**.
 - **Round Sync**: `task ui-restore -- --app de.felixnuesse.extract` brings back config and triggers. The zip lives in `secrets/roundsync/roundsync.zip` because `rclone.conf` holds the WebDAV password; a phone without the backup has the remote but no password until it is typed once.
 

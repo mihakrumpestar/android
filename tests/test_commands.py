@@ -626,24 +626,26 @@ def test_a_failed_read_does_not_satisfy_a_wait_for_absence(tmp_path):
 
 
 IF_ABSENT_DEVICE_CASES = [
-    ("selector absent", ["A", "B"], [(50, 50), (150, 50)], 2),
-    ("selector present", ["Brave", "A", "B"], [], 1),
+    ("selector absent", {}, ["A", "B"], [(50, 50), (150, 50)], 2),
+    ("unchecked target absent", {"checked": False}, ["A", "B"], [(50, 50), (150, 50)], 2),
+    ("selector present", {}, ["Brave", "A", "B"], [], 1),
 ]
 
 
 @pytest.mark.parametrize(
-    ("name", "labels", "taps", "dumps"),
+    ("name", "options", "labels", "taps", "dumps"),
     IF_ABSENT_DEVICE_CASES,
     ids=[case[0] for case in IF_ABSENT_DEVICE_CASES],
 )
 def test_if_absent_runs_its_children_only_when_the_selector_misses(
-    tmp_path, name, labels, taps, dumps
+    tmp_path, name, options, labels, taps, dumps
 ):
     store = write_setup_store(
         tmp_path,
         [
             {
                 "if_absent": {
+                    **options,
                     "selector": {"text": "Brave"},
                     "steps": [
                         {"tap": {"selector": {"text": "A"}}},
@@ -667,6 +669,43 @@ def test_if_absent_runs_its_children_only_when_the_selector_misses(
 
     assert fake.taps == taps
     assert fake.dumps == dumps
+
+
+@pytest.mark.parametrize(
+    ("initial", "wanted", "taps"),
+    [
+        (True, True, []),
+        (False, False, []),
+        (True, False, [(900, 50), (50, 50)]),
+        (False, True, [(900, 50), (50, 50)]),
+    ],
+)
+def test_if_absent_only_toggles_and_confirms_a_mismatched_switch(tmp_path, initial, wanted, taps):
+    condition = {"selector": {"text": "Sync"}, "checked": wanted}
+    store = write_setup_store(
+        tmp_path,
+        [
+            {
+                "if_absent": {
+                    **condition,
+                    "steps": [
+                        {"tap": {"selector": {"text": "Sync"}}},
+                        {"tap": {"selector": {"text": "Confirm"}}},
+                    ],
+                }
+            },
+            {"assert": condition},
+        ],
+    )
+    screens = [switch_screen(checked=initial)]
+    if taps:
+        screens.extend([xml_screen(xml_node(text="Confirm")), switch_screen(checked=wanted)])
+    fake = FakeDevice(screens)
+
+    assert commands.setup(store, "com.example.demo", None, out=io.StringIO(), device=fake) == 0
+
+    assert fake.taps == taps
+    assert fake.dumps == len(screens)
 
 
 def test_a_failed_dump_inside_an_if_absent_block_is_not_an_absence(tmp_path):

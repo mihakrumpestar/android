@@ -212,7 +212,7 @@
   },
   "shortcut5": {
    "type": "String",
-   "value": "org.ironfoxoss.ironfox/org.ironfoxoss.ironfox.App§splitter§0§splitter§IronFox§splitter§false"
+   "value": "com.brave.browser/com.google.android.apps.chrome.Main§splitter§0§splitter§Brave§splitter§false"
   },
   "shortcutAlignment": {
    "type": "String",

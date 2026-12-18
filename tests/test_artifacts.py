@@ -123,8 +123,8 @@ def test_compact_form_has_no_separator_whitespace():
 
 def test_digests_match_the_go_tool():
     expected = {
-        "obtainium": "8120ac000d5f365291a51cedabad4905faac0740175eba1f8e81d22b9a5eac6d",
-        "yamlauncher": "64b3c89e0c78338c44e3f2d24b69b9a8941c2f098909700d572908c4c357b037",
+        "obtainium": "39045692e8a0194dd151ef15aec3bfc345cc07a24d7da8f224936c11fd4e194b",
+        "yamlauncher": "c09bc704cd0b1406990342bb59be00a75eb5363b29a52a8373a543754bb08c9c",
     }
     for app, digest in expected.items():
         recipe = spec.parse(REPO / "policy/data" / app / "app.py").recipe
