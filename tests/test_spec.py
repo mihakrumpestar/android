@@ -1,6 +1,4 @@
-"""The app file: the facts it accepts, the rows it produces, what it refuses."""
-
-from __future__ import annotations
+"""App declarations, profile rows and file validation."""
 
 import pytest
 from support import VALID, app_file
@@ -9,24 +7,42 @@ from uiu import spec
 from uiu.dsl import ensure, pull, push, shell, tap
 from uiu.recipe import RecipeError
 
+PACKAGE = "com.example.demo"
+CAMERA = "android.permission.CAMERA"
+POLICY = {
+    "permissions": {CAMERA: ("granted", "scan codes")},
+    "appops": {"REQUEST_INSTALL_PACKAGES": ("allow", "self update")},
+    "roles": {"android.app.role.HOME": "the launcher"},
+    "doze": ("allow", "stay awake for alarms"),
+}
+INSTALL = {
+    "release": "https://example.invalid/releases/latest",
+    "checksum": "asset",
+    "assets": {"universal": "demo.apk"},
+}
+MINIMAL_APP = "from uiu.spec import build\nAPP = build(package='com.example.demo')\n"
+EMPTY_SHELL = (
+    "from uiu.dsl import app, shell\nAPP = app(package='com.example.demo', setup=[shell('')])"
+)
+SHELL = "APP = app(package='com.example.demo', setup=[shell('cmd statusbar add-tile x')])"
+ENSURE = "APP = app(package='com.example.demo', setup=[ensure(True, text='X')])"
+BLOCK = "APP = app(package='com.example.demo', setup=[if_absent(steps=[tap(text='A')], text='Missing')])"
 
-def test_build_accepts_the_documented_facts():
-    app = spec.build(
-        package="com.example.demo",
-        install={
-            "release": "https://example.invalid/releases/latest",
-            "checksum": "asset",
-            "assets": {"universal": "demo.apk"},
-        },
-        permissions={"android.permission.CAMERA": ("granted", "scan codes")},
-        appops={"REQUEST_INSTALL_PACKAGES": ("allow", "self update")},
-        roles={"android.app.role.HOME": "the launcher"},
-        doze=("allow", "stay awake for alarms"),
-        artifact="demo.json",
-        backup=[tap(desc="Settings"), pull("/sdcard/Download/a.json", "{{artifact}}")],
-        restore=[push("{{artifact}}", "/sdcard/Download/{{artifact}}")],
-    )
-    assert app.package == "com.example.demo"
+
+@pytest.mark.parametrize("source", ["build", "json"])
+def test_documented_facts_round_trip(tmp_path, source):
+    if source == "build":
+        app = spec.build(
+            package=PACKAGE,
+            install=INSTALL,
+            **POLICY,
+            artifact="demo.json",
+            backup=[tap(desc="Settings"), pull("/sdcard/Download/a.json", "{{artifact}}")],
+            restore=[push("{{artifact}}", "/sdcard/Download/{{artifact}}")],
+        )
+    else:
+        app = write_app(tmp_path, app_file({**VALID, **POLICY, "install": INSTALL}))
+    assert app.package == PACKAGE
     assert app.install is not None
     assert app.permissions == {"android.permission.CAMERA": ("granted", "scan codes")}
     assert app.appops == {"REQUEST_INSTALL_PACKAGES": ("allow", "self update")}
@@ -37,14 +53,7 @@ def test_build_accepts_the_documented_facts():
 
 
 def test_rows_names_every_namespace():
-    app = spec.build(
-        package="com.example.demo",
-        permissions={"android.permission.CAMERA": ("granted", "scan codes")},
-        appops={"REQUEST_INSTALL_PACKAGES": ("allow", "self update")},
-        roles={"android.app.role.HOME": "the launcher"},
-        doze=("allow", "stay awake for alarms"),
-    )
-    assert app.rows() == [
+    assert spec.build(package=PACKAGE, **POLICY).rows() == [
         ("permissions", "com.example.demo:android.permission.CAMERA", "granted", "scan codes"),
         ("appops", "com.example.demo:REQUEST_INSTALL_PACKAGES", "allow", "self update"),
         ("role", "android.app.role.HOME", "com.example.demo", "the launcher"),
@@ -53,208 +62,104 @@ def test_rows_names_every_namespace():
 
 
 def test_a_policy_only_app_has_no_recipe_and_no_rows():
-    app = spec.build(package="com.example.demo")
+    app = spec.build(package=PACKAGE)
     assert app.recipe is None
     assert app.rows() == []
 
 
-def test_a_permission_without_a_reason_is_refused():
-    with pytest.raises(RecipeError, match="needs a reason"):
-        spec.build(
-            package="com.example.demo", permissions={"android.permission.CAMERA": ("granted", " ")}
-        )
+@pytest.mark.parametrize("package", ["", "demo", "com.example/app", 1])
+def test_invalid_package(package):
+    with pytest.raises(RecipeError, match="not an Android package id"):
+        spec.build(package=package)
 
 
-def test_a_permission_with_an_unknown_value_is_refused():
-    with pytest.raises(RecipeError, match="is one of granted, revoked"):
-        spec.build(
-            package="com.example.demo", permissions={"android.permission.CAMERA": ("allow", "x")}
-        )
-
-
-def test_a_permission_name_with_a_space_is_refused():
-    with pytest.raises(RecipeError, match="letters, digits, dot, asterisk"):
-        spec.build(package="com.example.demo", permissions={"a b": ("granted", "x")})
-
-
-def test_a_permission_value_must_be_the_whole_word():
-    with pytest.raises(RecipeError, match="has invalid value"):
-        spec.build(
-            package="com.example.demo", permissions={"android.permission.CAMERA": ("grantedX", "x")}
-        )
-
-
-def test_a_role_name_must_end_at_the_role():
-    with pytest.raises(RecipeError, match="android.app.role name"):
-        spec.build(
-            package="com.example.demo", roles={"android.app.role.HOME.extra": "the launcher"}
-        )
-
-
-def test_an_invalid_package_id_is_refused():
-    for package in ("", "demo", "com.example/app", 1):
-        with pytest.raises(RecipeError):
-            spec.build(package=package)
-
-
-def test_an_unknown_install_field_is_refused():
-    with pytest.raises(RecipeError, match='install: unknown field "nope"'):
-        spec.build(package="com.example.demo", install={"nope": 1})
-
-
-def test_roles_must_be_android_app_role_names():
-    with pytest.raises(RecipeError, match="android.app.role name"):
-        spec.build(package="com.example.demo", roles={"HOME": "the launcher"})
-
-
-def test_a_role_without_a_reason_is_refused():
-    with pytest.raises(RecipeError, match="needs a reason"):
-        spec.build(package="com.example.demo", roles={"android.app.role.HOME": ""})
-
-
-def test_doze_is_allow_or_ignore():
-    with pytest.raises(RecipeError, match="allow, ignore"):
-        spec.build(package="com.example.demo", doze=("yes", "why"))
-
-
-@pytest.mark.parametrize("name", ["Not Normalized", "Under_score", ".hidden", "a b"])
-def test_parse_refuses_a_folder_that_is_not_normalized(tmp_path, name):
-    directory = tmp_path / name
-    directory.mkdir()
-    (directory / "app.py").write_text(
-        "from uiu.spec import build\nAPP = build(package='com.example.demo')\n"
-    )
-    with pytest.raises(RecipeError, match="not a normalized app name"):
-        spec.parse(directory / "app.py")
-
-
-def test_parse_refuses_a_file_not_named_app_py(tmp_path):
-    path = tmp_path / "policy.py"
-    path.write_text("from uiu.spec import build\nAPP = build(package='com.example.demo')\n")
-    with pytest.raises(RecipeError, match="must be named app.py"):
-        spec.parse(path)
-
-
-def test_parse_refuses_a_file_without_app(tmp_path):
-    path = tmp_path / "demo" / "app.py"
-    path.parent.mkdir()
-    path.write_text("PACKAGE = 'com.example.demo'\n")
-    with pytest.raises(RecipeError) as caught:
-        spec.parse(path)
-    assert str(path) in str(caught.value)
-    assert "set APP = app" in str(caught.value)
-
-
-def test_parse_refuses_an_app_that_is_not_an_app(tmp_path):
-    path = tmp_path / "demo" / "app.py"
-    path.parent.mkdir()
-    path.write_text("APP = {'package': 'com.example.demo'}\n")
-    with pytest.raises(RecipeError) as caught:
-        spec.parse(path)
-    assert str(path) in str(caught.value)
-    assert "set APP = app" in str(caught.value)
-
-
-def test_parse_sets_the_name_and_directory(tmp_path):
-    path = tmp_path / "demo" / "app.py"
-    path.parent.mkdir()
-    path.write_text("from uiu.spec import build\nAPP = build(package='com.example.demo')\n")
-    app = spec.parse(path)
-    assert app.name == "demo"
-    assert app.dir == path.parent
-    assert app.path == path
-
-
-def test_an_app_file_round_trips_every_fact_through_json(tmp_path):
-    path = tmp_path / "demo" / "app.py"
-    path.parent.mkdir()
-    path.write_text(
-        app_file(
-            {
-                **VALID,
-                "install": {
-                    "release": "https://example.invalid/releases/latest",
-                    "checksum": "asset",
-                    "assets": {"universal": "demo.apk"},
-                },
-                "permissions": {"android.permission.CAMERA": ["granted", "scan codes"]},
-                "appops": {"REQUEST_INSTALL_PACKAGES": ["allow", "self update"]},
-                "roles": {"android.app.role.HOME": "the launcher"},
-                "doze": ["allow", "stay awake for alarms"],
-            }
-        )
-    )
-    app = spec.parse(path)
-    assert app.permissions == {"android.permission.CAMERA": ("granted", "scan codes")}
-    assert app.appops == {"REQUEST_INSTALL_PACKAGES": ("allow", "self update")}
-    assert app.roles == {"android.app.role.HOME": "the launcher"}
-    assert app.doze == ("allow", "stay awake for alarms")
-    assert app.install is not None
-    assert app.recipe is not None
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        ("permissions", {CAMERA: ("granted", " ")}, "needs a reason"),
+        ("permissions", {CAMERA: ("allow", "x")}, "is one of granted, revoked"),
+        ("permissions", {"a b": ("granted", "x")}, "letters, digits, dot, asterisk"),
+        ("permissions", {CAMERA: ("grantedX", "x")}, "has invalid value"),
+        ("roles", {"android.app.role.HOME.extra": "the launcher"}, "android.app.role name"),
+        ("roles", {"HOME": "the launcher"}, "android.app.role name"),
+        ("roles", {"android.app.role.HOME": ""}, "needs a reason"),
+        ("install", {"nope": 1}, 'install: unknown field "nope"'),
+        ("doze", ("yes", "why"), "allow, ignore"),
+    ],
+)
+def test_invalid_policy(field, value, message):
+    with pytest.raises(RecipeError, match=message):
+        spec.build(package=PACKAGE, **{field: value})
 
 
 def write_app(tmp_path, body: str):
-    path = tmp_path / "demo" / "app.py"
+    path = tmp_path / "demo/app.py"
     path.parent.mkdir()
     path.write_text(body)
     return spec.parse(path)
 
 
-def test_an_app_file_with_a_setup_walk_parses(tmp_path):
-    app = write_app(
-        tmp_path,
-        "from uiu.dsl import app, shell\n"
-        "APP = app(package='com.example.demo', setup=[shell('cmd statusbar add-tile x')])\n",
-    )
-    assert app.recipe is not None
-    assert len(app.recipe.setup) == 1
-    assert app.recipe.setup[0].command == "cmd statusbar add-tile x"
-    assert app.recipe.artifact == ""
+@pytest.mark.parametrize(
+    "filename, body, message",
+    [
+        ("app.py", b"PACKAGE = 'com.example.demo'\n", "set APP = app"),
+        ("app.py", b"raise ValueError('boom')\n", "ValueError: boom"),
+        ("app.py", b'APP = "\xff"\n', "not UTF-8"),
+        ("recipe.py", app_file().encode(), "must be named app.py"),
+        ("Not Normalized/app.py", app_file().encode(), "normalized app name"),
+        ("policy.py", MINIMAL_APP.encode(), "must be named app.py"),
+        ("demo/app.py", b"PACKAGE = 'com.example.demo'\n", "set APP = app"),
+        ("demo/app.py", b"APP = {'package': 'com.example.demo'}\n", "set APP = app"),
+        ("demo/app.py", EMPTY_SHELL.encode(), "shell needs command"),
+        *[
+            (f"{name}/app.py", MINIMAL_APP.encode(), "not a normalized app name")
+            for name in ("Not Normalized", "Under_score", ".hidden", "a b")
+        ],
+    ],
+)
+def test_app_file_rejections(tmp_path, filename, body, message):
+    path = tmp_path / filename
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(body)
+    with pytest.raises(RecipeError, match=message) as caught:
+        spec.parse(path)
+    assert str(path) in str(caught.value)
+    assert message in str(caught.value)
 
 
-def test_an_app_file_with_only_setup_still_has_a_recipe(tmp_path):
-    app = write_app(
-        tmp_path,
-        "from uiu.dsl import app, ensure\n"
-        "APP = app(package='com.example.demo', setup=[ensure(True, text='X')])\n",
-    )
-    assert app.recipe is not None
-    assert app.recipe.backup == []
-    assert app.recipe.restore == []
-    assert app.recipe.setup[0].kind == "ensure"
+def test_parse_sets_the_name_and_directory(tmp_path):
+    app = write_app(tmp_path, MINIMAL_APP)
+    assert app.name == "demo"
+    assert app.dir == tmp_path / "demo"
+    assert app.path == tmp_path / "demo/app.py"
 
 
 def test_build_accepts_a_setup_walk():
-    app = spec.build(
-        package="com.example.demo",
-        setup=[ensure(True, text="X"), shell("cmd statusbar add-tile x")],
-    )
+    setup = [ensure(True, text="X"), shell("cmd statusbar add-tile x")]
+    app = spec.build(package=PACKAGE, setup=setup)
     assert app.recipe is not None
     assert [step.kind for step in app.recipe.setup] == ["ensure", "shell"]
 
 
-def test_a_shell_step_with_an_empty_command_is_refused(tmp_path):
-    path = tmp_path / "demo" / "app.py"
-    path.parent.mkdir()
-    path.write_text(
-        "from uiu.dsl import app, shell\nAPP = app(package='com.example.demo', setup=[shell('')])\n"
-    )
-    with pytest.raises(RecipeError, match="shell needs command"):
-        spec.parse(path)
-
-
-def test_an_app_file_with_an_if_absent_block_parses(tmp_path):
-    app = write_app(
-        tmp_path,
-        "from uiu.dsl import app, if_absent, tap\n"
-        "APP = app(\n"
-        "    package='com.example.demo',\n"
-        "    setup=[if_absent(steps=[tap(text='A')], text='Missing')],\n"
-        ")\n",
-    )
+@pytest.mark.parametrize(
+    "declaration, kind, command",
+    [
+        (SHELL, "shell", "cmd statusbar add-tile x"),
+        (ENSURE, "ensure", ""),
+        (BLOCK, "if_absent", ""),
+    ],
+)
+def test_setup_only_file(tmp_path, declaration, kind, command):
+    imports = "from uiu.dsl import app, ensure, if_absent, shell, tap\n"
+    app = write_app(tmp_path, imports + declaration)
     assert app.recipe is not None
+    assert app.recipe.artifact == ""
+    assert app.recipe.backup == []
+    assert app.recipe.restore == []
     assert len(app.recipe.setup) == 1
     step = app.recipe.setup[0]
-    assert step.kind == "if_absent"
-    assert len(step.steps) == 1
-    assert step.steps[0].kind == "tap"
+    assert step.kind == kind
+    assert step.command == command
+    if kind == "if_absent":
+        assert len(step.steps) == 1
+        assert step.steps[0].kind == "tap"

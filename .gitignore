@@ -1,6 +1,7 @@
 # The tools write local state here: snapshots of the device before a change, and
 # a cached app rating list. Never commit it.
 .state/
+.slim/deepwork/
 
 
 /secrets/

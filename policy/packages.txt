@@ -2,8 +2,8 @@
 # firmware A566BXXSFDZK1, Android user 0.
 #
 # Applied with:
-#   task disable -- policy/packages.txt --dry-run
-#   task disable -- policy/packages.txt
+#   uv run androidctl disable policy/packages.txt --dry-run
+#   uv run androidctl disable policy/packages.txt
 #
 # Only packages that exist on this firmware are listed. An absent package is
 # reported as drift, so a stale entry should be removed rather than left to

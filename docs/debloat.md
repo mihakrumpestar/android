@@ -5,8 +5,8 @@ Debloating means disabling preinstalled apps. It applies to the stock work phone
 ## Reading the device
 
 ```sh
-task report     # what is installed, with the facts that decide a keep/kill call
-task health     # launcher, keyboard, roles, crash buffer
+uv run androidctl report   # installed packages and the facts behind a keep/kill call
+uv run androidctl health   # launcher, keyboard, roles, crash buffer
 ```
 
 ## Disabling
@@ -14,9 +14,9 @@ task health     # launcher, keyboard, roles, crash buffer
 Run the list against the phone:
 
 ```sh
-task disable -- policy/packages.txt --dry-run   # preview
-task disable -- policy/packages.txt             # apply
-task restore                                    # roll back the newest snapshot
+uv run androidctl disable policy/packages.txt --dry-run   # preview
+uv run androidctl disable policy/packages.txt             # apply
+uv run androidctl restore                                 # roll back the newest snapshot
 ```
 
 `disable` snapshots first and prints the device's own message when a package refuses. `restore` puts back everything the snapshot had enabled, so packages you disabled yourself stay disabled.

@@ -1,18 +1,7 @@
-"""Install an app from its release, verified against a recorded checksum.
+"""Install the latest release declared in a public or private app.py.
 
-An app is one directory under `policy/data`, or under the private tree when the
-app itself must not be public. Its `app.py` carries the package id, and
-optionally the release URL, the checksum source, one asset per ABI and a
-starter, under `install=`. The same file holds the app's device state and its
-screen walk, so an install and a restore cannot disagree about the app.
-
-Every install resolves the current release, so the URL must point at the latest
-release endpoint: a pinned tag would go stale.
-
-The checksum is the point. Android checks that an APK is signed, not who signed
-it, so this module verifies the publisher's `.sha256` or, when none is
-published, the digest GitHub records for the uploaded asset, and refuses to
-return a file whose bytes do not match.
+Android checks that an APK is signed, not who signed it. Verify the publisher's
+.sha256 or GitHub's asset digest before returning any file.
 """
 
 from __future__ import annotations
@@ -21,7 +10,9 @@ import hashlib
 import http.client
 import json
 import re
-from collections.abc import Callable, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,9 +20,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
+from uiu import DEFAULT_APPS
 from uiu.recipe import RecipeError, valid_package
 from uiu.spec import App, parse
-from uiu.store import DEFAULT_APPS, StoreError, app_files
+from uiu.store import StoreError, app_files
 
 UNIVERSAL = "universal"
 
@@ -41,10 +33,9 @@ TIMEOUT = 120
 # Read and hash in chunks so an APK never has to fit in memory.
 CHUNK = 64 * 1024
 
-_KEYS = ("assets", "checksum", "hint", "release", "start")
 _START_KEYS = ("library", "process")
-_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _BARE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
 
 
 class AppError(RuntimeError):
@@ -74,8 +65,6 @@ class AppSpec:
 
 @dataclass(frozen=True)
 class Asset:
-    """One file attached to a release."""
-
     name: str
     url: str
     size: int = 0
@@ -84,78 +73,62 @@ class Asset:
 
 @dataclass(frozen=True)
 class Release:
-    """The subset of GitHub's release payload this needs."""
-
     tag: str
     assets: tuple[Asset, ...] = ()
 
     def find(self, name: str) -> Asset:
-        """The asset called `name`. A missing name is an error, never a fallback."""
         for asset in self.assets:
             if asset.name == name:
                 return asset
         raise AppError(f'release {self.tag} has no asset "{name}"')
 
     def find_checksum(self, apk: Asset) -> Asset:
-        """The publisher's `.sha256` asset for an APK.
-
-        A release without one is an error: skipping verification is not an
-        option.
-        """
+        """A missing checksum must fail, never skip verification."""
         return self.find(apk.name + ".sha256")
 
 
 def load(
     package: str, apps: Path | str = DEFAULT_APPS, secrets: Path | str | None = None
 ) -> AppSpec:
-    """Resolve an app by package id, reading its app file."""
-    if not valid_package(package):
-        raise AppError(f'not a package name: "{package}"')
+    return load_many([package], apps, secrets)[0]
 
+
+def load_many(
+    packages: Sequence[str], apps: Path | str = DEFAULT_APPS, secrets: Path | str | None = None
+) -> list[AppSpec]:
+    """Validate all install declarations once and resolve the bootstrap list in order."""
+    if not packages:
+        return []
+    for package in packages:
+        if not valid_package(package):
+            raise AppError(f'not a package name: "{package}"')
+
+    specs: dict[str, list[AppSpec]] = {}
     try:
-        paths = app_files(apps, secrets)
-    except StoreError as error:
+        for path in app_files(apps, secrets):
+            app = parse(path)
+            if app.install is not None:
+                specs.setdefault(app.package, []).append(_spec(path, app))
+    except (StoreError, RecipeError) as error:
         raise AppError(str(error)) from error
-    specs: list[AppSpec] = []
-    for path in paths:
-        app = _app(path)
-        if app.install is None:
-            # An app with no release facts is installed some other way, such as
-            # the Play Store, so it cannot answer `task install`.
-            continue
-        specs.append(_spec(path, app))
 
-    matching = [spec for spec in specs if spec.package == package]
-    if not matching:
-        raise AppError(
-            f'no app file declares an install for "{package}" in the policy or private tree'
-        )
-    if len(matching) > 1:
-        names = ", ".join(str(spec.name) for spec in matching)
-        raise AppError(f'package "{package}" is declared by more than one app file: {names}')
-    return matching[0]
-
-
-def _app(path: Path) -> App:
-    """Read one app file, turning its parse error into an install error."""
-    try:
-        return parse(path)
-    except RecipeError as error:
-        raise AppError(str(error)) from error
+    result = []
+    for package in packages:
+        matching = specs.get(package)
+        if not matching:
+            raise AppError(
+                f'no app file declares an install for "{package}" in the policy or private tree'
+            )
+        if len(matching) > 1:
+            names = ", ".join(spec.name for spec in matching)
+            raise AppError(f'package "{package}" is declared by more than one app file: {names}')
+        result.append(matching[0])
+    return result
 
 
 def _spec(path: Path, app: App) -> AppSpec:
-    """Validate one app's install facts into an install spec."""
-    name = app.name
-    if not _NAME_RE.match(name):
-        raise AppError(
-            f'{path}: folder "{name}" is not a normalized app name;'
-            " use lowercase letters, digits, dot, dash or underscore"
-        )
+    # spec.parse already validated the folder and install field names.
     payload: dict[str, Any] = app.install or {}
-    for key in payload:
-        if key not in _KEYS:
-            raise AppError(f'{path}: unknown install field "{key}"')
 
     release = payload.get("release")
     if not isinstance(release, str) or not release.startswith("https://"):
@@ -170,15 +143,13 @@ def _spec(path: Path, app: App) -> AppSpec:
         raise AppError(f'{path}: "checksum" is "asset" or "digest"')
 
     raw_assets = payload.get("assets")
-    if not isinstance(raw_assets, dict):
+    if (
+        not isinstance(raw_assets, dict)
+        or not raw_assets
+        or not all(isinstance(name, str) and name for name in raw_assets.values())
+    ):
         raise AppError(f'{path}: "assets" maps an ABI to a release asset name')
-    assets: dict[str, str] = {}
-    for abi, asset_name in raw_assets.items():
-        if not isinstance(asset_name, str) or not asset_name:
-            raise AppError(f'{path}: "assets" maps an ABI to a release asset name')
-        assets[str(abi)] = asset_name
-    if not assets:
-        raise AppError(f'{path}: "assets" maps an ABI to a release asset name')
+    assets = {str(abi): name for abi, name in raw_assets.items()}
     if UNIVERSAL not in assets:
         raise AppError(f'{path}: "assets" needs a "{UNIVERSAL}" fallback')
 
@@ -187,15 +158,7 @@ def _spec(path: Path, app: App) -> AppSpec:
         raise AppError(f'{path}: "hint" is a string')
 
     start = _start(path, payload.get("start"))
-    return AppSpec(
-        name=name,
-        package=app.package,
-        release=release,
-        assets=assets,
-        checksum=checksum,
-        hint=hint,
-        start=start,
-    )
+    return AppSpec(app.name, app.package, release, assets, checksum, hint, start)
 
 
 def _start(path: Path, raw: Any) -> StartSpec | None:
@@ -216,61 +179,51 @@ def _start(path: Path, raw: Any) -> StartSpec | None:
 
 
 def asset_for(spec: AppSpec, abilist: Sequence[str]) -> str:
-    """Pick the release asset for an abilist, the device's supported CPU types.
-
-    The list is best first, so the first supported ABI wins. Anything unknown,
-    including an empty list, falls back to the universal build.
-    """
+    """Device ABIs are best first. Fall back to the universal build."""
     for abi in abilist:
         if abi in spec.assets:
             return spec.assets[abi]
     return spec.assets[UNIVERSAL]
 
 
-def latest_release(spec: AppSpec, *, open_url: Callable[..., Any] = urlopen) -> Release:
-    """Fetch the current release metadata. A non-200 response is an error."""
+@contextmanager
+def _fetch(url: str, label: str, open_url: Callable[..., Any]) -> Iterator[Any]:
+    """Keep HTTP failures and interrupted reads consistent for every release asset."""
     try:
-        with open_url(spec.release, timeout=TIMEOUT) as response:
+        with open_url(url, timeout=TIMEOUT) as response:
             if response.status != 200:
-                raise AppError(f"{spec.name} release: {_status(response.status)}")
-            body = response.read()
+                raise AppError(f"{label}: {_status(response.status)}")
+            yield response
     except HTTPError as error:
-        raise AppError(f"{spec.name} release: {_status(error.code)}") from error
-    except http.client.HTTPException as error:
-        raise AppError(f"fetching {spec.name} release: {error}") from error
-    except OSError as error:
-        raise AppError(f"fetching {spec.name} release: {error}") from error
+        raise AppError(f"{label}: {_status(error.code)}") from error
+    except (http.client.HTTPException, OSError) as error:
+        raise AppError(f"fetching {label}: {error}") from error
+
+
+def latest_release(spec: AppSpec, *, open_url: Callable[..., Any] = urlopen) -> Release:
+    with _fetch(spec.release, f"{spec.name} release", open_url) as response:
+        body = response.read()
     try:
         payload: Any = json.loads(body)
-        release = Release(
-            tag=str(payload["tag_name"]),
-            assets=tuple(
-                Asset(
-                    name=str(item["name"]),
-                    url=str(item["browser_download_url"]),
-                    size=int(item.get("size", 0)),
-                    digest=str(item.get("digest") or ""),
-                )
-                for item in payload["assets"]
-            ),
+        tag = str(payload["tag_name"])
+        assets = tuple(
+            Asset(
+                name=str(item["name"]),
+                url=str(item["browser_download_url"]),
+                size=int(item.get("size", 0)),
+                digest=str(item.get("digest") or ""),
+            )
+            for item in payload["assets"]
         )
     except (KeyError, TypeError, ValueError) as error:
         raise AppError(f"parsing release metadata: {error}") from error
-    return release
+    return Release(tag, assets)
 
 
 def expected_hash(
-    spec: AppSpec,
-    release: Release,
-    apk: Asset,
-    *,
-    open_url: Callable[..., Any] = urlopen,
+    spec: AppSpec, release: Release, apk: Asset, *, open_url: Callable[..., Any] = urlopen
 ) -> str:
-    """The digest `apk` must match, from the release or the publisher's file.
-
-    `spec.checksum` decides the source: the digest GitHub records for the
-    uploaded asset, or the publisher's `.sha256` asset.
-    """
+    """Use only the checksum source declared by the app."""
     if spec.checksum == "digest":
         return _digest(apk)
     return _published_hash(release.find_checksum(apk), open_url=open_url)
@@ -279,84 +232,47 @@ def expected_hash(
 def _digest(apk: Asset) -> str:
     prefix, _, value = apk.digest.partition(":")
     digest = value.lower()
-    if (
-        prefix.lower() != "sha256"
-        or len(digest) != 64
-        or any(character not in "0123456789abcdef" for character in digest)
-    ):
+    if prefix.lower() != "sha256" or not _SHA256.fullmatch(digest):
         raise AppError(f"{apk.name} has no sha256 digest in the release metadata")
     return digest
 
 
 def _published_hash(asset: Asset, *, open_url: Callable[..., Any] = urlopen) -> str:
-    """Download and parse a `.sha256` asset into a lowercase hex digest.
-
-    The file holds the digest alone, or the digest followed by a filename.
-    Anything else, including an empty body, is an error.
-    """
-    try:
-        with open_url(asset.url, timeout=TIMEOUT) as response:
-            if response.status != 200:
-                raise AppError(f"{asset.name}: {_status(response.status)}")
-            body = response.read()
-    except HTTPError as error:
-        raise AppError(f"{asset.name}: {_status(error.code)}") from error
-    except http.client.HTTPException as error:
-        raise AppError(f"fetching {asset.name}: {error}") from error
-    except OSError as error:
-        raise AppError(f"fetching {asset.name}: {error}") from error
-
-    fields = body.split()
+    """The publisher may include a filename after the digest."""
+    with _fetch(asset.url, asset.name, open_url) as response:
+        fields = response.read().split()
     if not fields:
         raise AppError(f"{asset.name} is empty")
     digest = fields[0].decode("ascii", "replace").lower()
-    if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+    if not _SHA256.fullmatch(digest):
         raise AppError(f"{asset.name} does not hold a sha256 digest: {digest!r}")
     return digest
 
 
 def download(
-    asset: Asset,
-    want: str,
-    directory: Path | str,
-    *,
-    open_url: Callable[..., Any] = urlopen,
+    asset: Asset, want: str, directory: Path | str, *, open_url: Callable[..., Any] = urlopen
 ) -> Path:
-    """Fetch an asset into `directory` and verify it against `want`.
-
-    The path is returned only after the bytes match the publisher's digest. The
-    file is removed on a short write, an HTTP error, or a mismatch, so a
-    corrupted APK cannot be installed later.
-    """
+    """Stage on the destination filesystem so a failure leaves the last verified APK intact."""
+    if asset.name in ("", ".", "..") or Path(asset.name).name != asset.name:
+        raise AppError("a release asset must have a single filename")
     target = Path(directory)
+    path = target / asset.name
     try:
         target.mkdir(parents=True, exist_ok=True, mode=0o755)
+        with tempfile.TemporaryDirectory(dir=target) as staging:
+            staged = Path(staging) / "download"
+            with _fetch(asset.url, asset.name, open_url) as response:
+                got = _copy_verified(response, staged, asset.name)
+            if got != want:
+                raise AppError(
+                    f"{asset.name} checksum mismatch\n"
+                    f"  publisher says {want}\n"
+                    f"  downloaded     {got}\n"
+                    "refusing to install; retry, and if it persists, investigate the release"
+                )
+            staged.replace(path)
     except OSError as error:
-        raise AppError(f"creating download directory: {error}") from error
-    path = target / asset.name
-
-    try:
-        with open_url(asset.url, timeout=TIMEOUT) as response:
-            if response.status != 200:
-                # Nothing has been written yet, so a previously verified copy
-                # stays in place, the way the old tool left it.
-                raise AppError(f"{asset.name}: {_status(response.status)}")
-            got = _copy_verified(response, path, asset.name)
-    except HTTPError as error:
-        raise AppError(f"{asset.name}: {_status(error.code)}") from error
-    except http.client.HTTPException as error:
-        raise AppError(f"fetching {asset.name}: {error}") from error
-    except OSError as error:
-        raise AppError(f"fetching {asset.name}: {error}") from error
-
-    if got != want:
-        _remove(path)
-        raise AppError(
-            f"{asset.name} checksum mismatch\n"
-            f"  publisher says {want}\n"
-            f"  downloaded     {got}\n"
-            "refusing to install; retry, and if it persists, investigate the release"
-        )
+        raise AppError(f"saving {asset.name}: {error}") from error
     return path
 
 
@@ -369,32 +285,15 @@ def _copy_verified(response: Any, path: Path, name: str) -> str:
                 digest.update(chunk)
                 if file.write(chunk) != len(chunk):
                     raise AppError(f"downloading {name}: short write to {path}")
-    except OSError as error:
-        _remove(path)
+    except (OSError, http.client.HTTPException) as error:
         raise AppError(f"downloading {name}: {error}") from error
-    except http.client.HTTPException as error:
-        _remove(path)
-        raise AppError(f"downloading {name}: {error}") from error
-    except AppError:
-        _remove(path)
-        raise
     return digest.hexdigest()
 
 
-def _remove(path: Path) -> None:
-    """Best effort: the mismatch is the error worth reporting."""
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
 def _status(code: int) -> str:
-    """Render a status code with its reason, for example `404 Not Found`."""
     reason = http.client.responses.get(code, "")
     return f"{code} {reason}".strip()
 
 
 def describe(release: Release, asset: Asset, digest: str) -> str:
-    """Render the plan for a human before anything is downloaded."""
     return f"{release.tag} {asset.name}\n  {asset.url}\n  sha256 {digest}"

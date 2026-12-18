@@ -1,13 +1,7 @@
-"""Universal Android Debloater ratings, cached under the state directory.
+"""Cache Universal Android Debloater ratings unchanged, revalidating via ETag.
 
-The upstream list is a community opinion, not authority: on a stock Samsung the
-package marked Recommended is often the dangerous one. Ratings are an input to
-a human decision, not a reproducible artifact, so they are read from a branch
-and refreshed whenever the network allows.
-
-An ETag is a version tag the server compares, so a warm cache costs one 304
-response instead of the whole file. The response bytes are cached unchanged,
-because re-encoding them would churn the file for no gain.
+Ratings inform a human decision, never automatic removal. Even a package
+marked Recommended can be dangerous to disable.
 """
 
 from __future__ import annotations
@@ -21,8 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# A branch, never a commit: a pinned commit silently ages while the device keeps
-# updating.
+# A pinned commit would silently age while the device keeps updating.
 UAD_BRANCH = "main"
 
 UAD_URL = (
@@ -39,8 +32,6 @@ class RatingsError(RuntimeError):
 
 @dataclass
 class Rating:
-    """One entry from the upstream list."""
-
     removal: str = ""
     list: str = ""
     description: str = ""
@@ -50,39 +41,28 @@ class Rating:
 
 @dataclass
 class Ratings:
-    """The upstream list plus where it came from."""
-
     by_package: dict[str, Rating]
     source: str
     detail: str = ""
 
     def __str__(self) -> str:
-        if self.detail:
-            return f"{self.source} ({self.detail})"
-        return self.source
+        return f"{self.source} ({self.detail})" if self.detail else self.source
 
 
 def load_ratings(
-    state_dir: Path | str,
-    url: str = UAD_URL,
-    fetch: Fetcher | None = None,
+    state_dir: Path | str, url: str = UAD_URL, fetch: Fetcher | None = None
 ) -> Ratings:
-    """Fetch the list, revalidating the cache with its ETag.
-
-    Offline with a cache is not an error: describing the device is still useful.
-    Offline without one is.
-    """
+    """Keep reports useful offline when a cached copy exists."""
     state = Path(state_dir)
     cache_path = state / "uad_lists.json"
     etag_path = state / "uad_lists.etag"
 
     cached = _read_bytes(cache_path)
     stored_etag = _read_bytes(etag_path).decode("utf-8", "replace").rstrip("\r\n")
-    request_etag = stored_etag if cached and stored_etag else ""
 
     fetcher = fetch or _fetch
     try:
-        status, body, etag = fetcher(url, request_etag)
+        status, body, etag = fetcher(url, stored_etag if cached else "")
     except (RatingsError, OSError) as error:
         if cached:
             return _decode(cached, "cache", str(error))
@@ -91,7 +71,7 @@ def load_ratings(
     if status == 304:
         if not cached:
             raise RatingsError("upstream returned 304 but no cache exists")
-        return _decode(cached, "revalidated", "")
+        return _decode(cached, "revalidated")
 
     if status == 200:
         fresh = body or b""
@@ -107,7 +87,7 @@ def load_ratings(
                 etag_path.unlink(missing_ok=True)
         except OSError:
             pass  # A missing ETag costs one full fetch next time, nothing more.
-        return _decode(fresh, "fetched", "")
+        return _decode(fresh, "fetched")
 
     reason = f"{status} {http.client.responses.get(status, '')}".strip()
     if cached:
@@ -116,7 +96,6 @@ def load_ratings(
 
 
 def _fetch(url: str, etag: str) -> tuple[int, bytes | None, str]:
-    """The real fetch: one GET, 60 seconds, reused only through the cache."""
     request = urllib.request.Request(url, method="GET")
     if etag:
         request.add_header("If-None-Match", etag)
@@ -137,7 +116,7 @@ def _read_bytes(path: Path) -> bytes:
         return b""
 
 
-def _decode(body: bytes, source: str, detail: str) -> Ratings:
+def _decode(body: bytes, source: str, detail: str = "") -> Ratings:
     try:
         payload = json.loads(body)
     except ValueError as error:
@@ -149,7 +128,7 @@ def _decode(body: bytes, source: str, detail: str) -> Ratings:
         if not isinstance(entry, dict):
             raise RatingsError(f"parsing upstream ratings: {name} is not an object")
         by_package[str(name)] = _rating(entry)
-    return Ratings(by_package=by_package, source=source, detail=detail)
+    return Ratings(by_package, source, detail)
 
 
 def _rating(entry: dict[str, Any]) -> Rating:
@@ -163,6 +142,4 @@ def _rating(entry: dict[str, Any]) -> Rating:
 
 
 def _strings(value: Any) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        return ()
-    return tuple(str(item) for item in value)
+    return tuple(map(str, value)) if isinstance(value, list) else ()

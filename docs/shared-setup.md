@@ -4,16 +4,18 @@ Apps and settings every phone gets. Debloat the stock phone first, see [Debloat]
 
 ## Apps
 
-Obtainium is the only app store; its export is the app list. `task ui-backup -- --app dev.imranr.obtainium` stores it in `policy/data/obtainium/obtainium.json`, dropping versions, changelogs, timestamps and asset lists and ordering apps by package id; Obtainium refills the rest on its next check. `task ui-restore -- --app dev.imranr.obtainium` brings it back, and each app installs from it.
+On a fresh phone, enable USB debugging, attach the cable and run `uv run androidctl init`. It reads `policy/init.txt`, installs Shizuku-Next and Obtainium, verifies each APK and starts Shizuku's server over USB. Keep the cable connected until it prints `started`.
 
-Use the repo task for backups. In Obtainium's **Settings → Import/export**, turn off **Automatically export on changes** and **Export installed apps only**, and set **Include settings: All**. Use **Pick export directory** to select `uiu-backup-tmp/obtainium` in internal storage, outside Downloads and any synced folder. The walk checks that it is Obtainium's only writable folder grant, removes the temporary export after copying it, and leaves the device-specific folder out of the saved settings.
-
-Fresh phone: enable USB debugging, attach the cable, run `task init`. It reads `policy/init.txt`, installs Shizuku-Next and Obtainium, verifies each APK, and starts Shizuku's server over USB so Obtainium installs every app through it. Keep the cable until it prints `started`.
+To preview or install just Obtainium:
 
 ```sh
-task install -- dev.imranr.obtainium
-task install -- dev.imranr.obtainium --dry-run
+uv run androidctl install dev.imranr.obtainium --dry-run
+uv run androidctl install dev.imranr.obtainium
 ```
+
+Obtainium installs the remaining apps through Shizuku. In **Settings → Import/export**, turn off **Automatically export on changes** and **Export installed apps only**, and set **Include settings: All**. Use **Pick export directory** to select `uiu-backup-tmp/obtainium` in internal storage, outside Downloads and any synced folder. The backup checks that this is Obtainium's only writable folder grant, removes the temporary export after copying it and omits the device-specific folder from saved settings.
+
+`uv run uiu backup --app dev.imranr.obtainium` saves the public list in `policy/data/obtainium/obtainium.json`, sorted by package ID. Obtainium refills versions, changelogs, timestamps and asset lists on its next check. Use `uv run uiu restore --app dev.imranr.obtainium` to import the list.
 
 An app is one directory under `policy/data` with one `app.py`: package id written once at the top, release facts, device state, screen walks.
 
@@ -33,13 +35,13 @@ For apps installed directly, see [Obtainium's install block](../policy/data/obta
 `policy/profile.conf` holds device settings, each app file holds its own. Together they are one declaration, a duplicate key is an error, and one snapshot covers both.
 
 ```sh
-task apply            # dry run
-task apply -- --yes   # write
-task verify           # report drift
-task revert           # restore the values captured before the last apply
+uv run androidctl apply         # preview
+uv run androidctl apply --yes   # write
+uv run androidctl verify        # report drift
+uv run androidctl revert        # undo the latest profile write on this phone
 ```
 
-`apply -- --yes` grants every permission, app op, role and doze entry across `policy/data/*/app.py` in one run and enables the services named in `profile.conf`. The section picks the store:
+`apply --yes` applies the permissions, app ops, roles and doze entries in `policy/data/*/app.py` and enables the services named in `profile.conf`. The section picks the store:
 
 - `system`, `secure`, `global`: the Settings provider.
 - `telephony` and the listed DeviceConfig namespaces: DeviceConfig.
@@ -47,13 +49,31 @@ task revert           # restore the values captured before the last apply
 
 An unknown section is an error. App-scoped keys name the package (`<package>:<permission>` for permissions, app ops and domains, the package alone otherwise); an entry for a package not installed for user 0 is skipped and counted, so one file covers both phones.
 
-Every write is read back, because the platform sometimes accepts one and ignores it. A key is `explicit` (apply writes, revert restores), `implicit` (derived; apply writes, revert resets) or `unset` (nothing stored, which is how a typo shows up). DeviceConfig rejects unknown keys; the Settings provider echoes them back, so a vendor key can read as matching while the UI ignores it, and a setting that matters on one phone belongs in a per-phone file.
+Every write is read back, because the platform sometimes accepts one and ignores it. A key is `explicit` (revert restores its previous value), `implicit` (derived) or `unset` (nothing stored). Revert tries to reset derived and unset keys. It reports an error if a store cannot reset a key or the result does not match. DeviceConfig rejects unknown keys; the Settings provider echoes them back, so a vendor key can read as matching while the UI ignores it.
 
-Preferences under `/data/data/<package>` need root, so a profile stops at platform state; apps keeping files under `/sdcard/Android/data/<package>/` are the exception, which is how Obtainium's list moves.
+## Sync
 
-## Steps no command can do
+Choose one direction. Start with a preview, then repeat with `--yes` to write. The default scope is the declared settings, not the whole phone.
 
-By hand, once per phone; everything else is a command above or a walk (`task ui-setup -- --app <package>`, `task ui-restore -- --app <package>`).
+```sh
+uv run androidctl sync --from-phone
+uv run androidctl sync --from-phone --key system/vibrate_when_ringing --yes
+uv run androidctl sync --to-phone --key telephony/ramping_ringer_duration
+uv run androidctl sync --from-phone --app dev.imranr.obtainium --app de.felixnuesse.extract
+uv run androidctl sync --to-phone --app eu.ottop.yamlauncher
+```
+
+Repeat `--key SECTION/KEY` to narrow the settings. Pulls update quoted values in `policy/profile.conf` and direct permission, app-op and doze literals in `app.py`, keeping reasons and comments. They refuse changed role assignments, computed expressions, unset or derived values and values the source cannot represent. Resolve those manually or select other keys. Missing packages are skipped unless you requested their key explicitly. Review the diff before committing, especially values that identify this phone.
+
+`--app PACKAGE` selects only the named backups. Add `--profile` for all declared settings or `--key` for specific ones. Obtainium, Round Sync and Yam Launcher support both directions. Setup and restore-only walks are excluded. Even a preview needs the app ready to export: it unlocks the screen, stops and opens the app, creates temporary files and removes them. It does not import data or update saved backups. Use the private tree and SOPS identity described below.
+
+On a pull, changed backups must export consistently twice. Sync checks the encrypted staged copy before replacement and checks the saved state afterwards. For new Obtainium entries, add private IDs to `secrets/obtainium/private.json` as `apps[id=com.example.bank]`. Approve each new **public** ID explicitly with `--allow-public-app ID` on the sync command. `uv run uiu backup` also refuses unclassified entries.
+
+On a push, **`--yes` alone never overwrites differing app data**. Review the preview before repeating with `--yes --force`. Sync checks every selected app before the first write, then applies settings and restores changed backups in order. If a step fails, sync stops without undoing completed steps. Preview again to see what remains. `uv run androidctl revert` covers profile writes only; app undo files are full pre-import exports in `.state/ui/<package>/`. Keep them private and use the app's own import to recover.
+
+## Per-phone setup
+
+Some apps need manual setup before you can run their UI steps.
 
 - **Shizuku-Next**: grant auto-start, enable Start on boot, allow Background processes; Android 12+ otherwise kills the boot-started server. `WRITE_SECURE_SETTINGS` is an install permission, so `apply` cannot verify it:
 
@@ -65,9 +85,9 @@ By hand, once per phone; everything else is a command above or a walk (`task ui-
 - **MicroG**: run the self-check.
 - **Orbot**: start it and enable VPN mode.
 - **Aurora Store**: tap **Anonymous** on the splash screen; the status moves from "Requesting new session" to "Verifying new session" and lands on the grid. Nothing is typed.
-- **Brave**: choose your autofill provider in Android and finish Brave's first-run prompts. Run `task ui-setup -- --app com.brave.browser` to use Android autofill, turn off password saving, automatic sign-in and usage reports, and enable Aggressive Shields, cookie notice blocking and Night Mode. Brave may restart. The [browser policy](../policy/data/brave/app.py) sets Brave as the default when you apply the profile.
-- **OsmAnd**: restore a `.osf` from the phone-sync folder: map screen > bottom-left menu > Settings > **Import/export** > **Import from file** > pick the `.osf` > tick three rows (**Continue** stays disabled until one is ticked) > **Continue** > **Replace all** > **Restart**.
-- **Round Sync**: `task ui-restore -- --app de.felixnuesse.extract` brings back config and triggers. The zip lives in `secrets/roundsync/roundsync.zip` because `rclone.conf` holds the WebDAV password; a phone without the backup has the remote but no password until it is typed once.
+- **Brave**: choose your autofill provider in Android and finish Brave's first-run prompts. Run `uv run uiu setup --app com.brave.browser` to use Android autofill, turn off password saving, automatic sign-in and usage reports, and enable Aggressive Shields, cookie notice blocking and Night Mode. Brave may restart. The [browser policy](../policy/data/brave/app.py) sets Brave as the default when you apply the profile.
+- **OsmAnd**: `uv run uiu restore --app net.osmand.plus` imports the stored `.osf` and selects **Replace all**. There is no automatic undo or comparison.
+- **Round Sync**: `uv run uiu restore --app de.felixnuesse.extract` brings back config and triggers. The zip lives in `secrets/roundsync/roundsync.zip` because `rclone.conf` holds the WebDAV password; a phone without the backup has the remote but no password until it is typed once.
 
 ## Backups
 
@@ -89,7 +109,7 @@ A walk is Python built with `uiu.dsl`, and the module-level `APP` is the whole c
 
 Two trees: most recipes are public policy, while an export describes one person's phone. The private tree is `--secrets`, `ANDROID_SECRETS_DIR` or `./secrets`, in that order, and is its own git repository; a private app keeps `<app>/app.py` there in plaintext, and the store reads both trees.
 
-`task ui-backup` encrypts private exports as SOPS binary envelopes using only the public age recipient in the private tree's `.sops.yaml`. Its SHA-256 is of the saved file, not the decrypted app state. Keep selector lists as plaintext policy in the private tree so a backup can split the export without a key.
+`uv run uiu backup` encrypts private exports as SOPS binary envelopes using only the public age recipient in the private tree's `.sops.yaml`. Its SHA-256 is of the saved file, not the decrypted app state. Keep selector lists as plaintext policy in the private tree so a backup can split the export without a key.
 
 Verification and restore decrypt private exports in memory and need the private `SOPS_AGE_KEY` from `secretspec.toml` (system keyring; `secretspec set SOPS_AGE_KEY` once per machine). Back up that key offline; see `secrets/README.md`.
 
@@ -108,33 +128,35 @@ A path is in one list, never both. `private` needs JSON and may name a file, the
 "private": "private.json"
 ```
 
-A plain path moves one value; a path with an identity (`apps[id=com.example.bank]`) moves one element and leaves the rest public. An identity matching nothing fails, a plain path the app may omit only warns, and a path crossing a list is refused. Neither list handles a value whose path changes with your data. `volatile` names self-changing fields, `sort` names lists whose order is meaningless, so exports compare equal.
+A plain path moves one value; an identity (`apps[id=com.example.bank]`) moves one element and leaves the rest public. A duplicate identity or a path crossing a list is refused. An absent plain path only warns. A missing identity blocks saving a backup, but a fresh phone that lacks it can still be compared and restored from a complete backup. `volatile` masks self-changing fields and `sort` orders lists whose order is meaningless.
 
 ```sh
-task ui-list                                  # app files and whether an export is stored
-task ui-setup -- --app com.aurora.store       # run the in-app setup walk
-task ui-setup -- --app org.fossify.phone       # turn off dialpad vibrations and beeps
-task ui-setup -- --app com.sec.android.app.clockpackage  # 05:40 weekday alarm
-task ui-setup -- --app com.android.settings              # Sleeping Do Not Disturb rule
-task ui-setup -- --app md.obsidian                       # Nextcloud sync plugin
-task ui-setup -- --app deckers.thibault.aves.libre       # default photo viewer on One UI
-task ui-backup -- --app eu.ottop.yamlauncher  # export and store
-task ui-verify -- --app eu.ottop.yamlauncher  # re-export and diff
-task ui-restore -- --app eu.ottop.yamlauncher # push the stored export back
+uv run uiu list                                         # recipes and stored exports
+uv run uiu setup --app com.aurora.store                  # run the in-app setup walk
+uv run uiu setup --app org.fossify.phone                 # turn off dialpad vibrations and beeps
+uv run uiu setup --app com.sec.android.app.clockpackage  # 05:40 weekday alarm
+uv run uiu setup --app com.android.settings              # Sleeping Do Not Disturb rule
+uv run uiu setup --app md.obsidian                       # Nextcloud sync plugin
+uv run uiu setup --app deckers.thibault.aves.libre       # default photo viewer on One UI
+uv run uiu backup --app eu.ottop.yamlauncher             # export and store
+uv run uiu verify --app eu.ottop.yamlauncher             # re-export and diff
+uv run uiu restore --app eu.ottop.yamlauncher            # guarded import
 ```
 
 Run the Aves setup after installing Aves Libre on the Samsung phone. It sets and checks the photo viewer without changing video defaults. If another viewer is already the default, clear that app's defaults first in **Settings > Apps > [viewer] > Set as default**. Samsung Camera's thumbnail still targets Samsung Gallery. With Samsung Gallery disabled, review your shots in **Aves Libre > Albums > Camera**.
 
-Obsidian's vault must be named like the desktop's, because that name is the remote folder; the first sync pulls notes, attachments and plugin settings. The engine is `uiu` (`uv run uiu`), driving uiautomator2 as the shell user, so nothing is installed on the device. A step is one action: `launch`, `tap`, `type`, `clear`, `wait`, `key`, `scroll`, `sleep`, `pull`, `push`, `capture`, `assert`, `shell`, `ensure`, `if_absent`.
+Obsidian's vault must be named like the desktop's, because that name is the remote folder; the first sync pulls notes, attachments and plugin settings. The engine is `uiu` (`uv run uiu`), driving uiautomator2 as the shell user. A step is one action: `launch`, `tap`, `type`, `clear`, `wait`, `key`, `scroll`, `sleep`, `pull`, `push`, `capture`, `assert`, `shell`, `ensure`, `if_absent`.
 
-Selectors use `text`, `id`, `desc` or `textContains` plus `index`, never coordinates. `type` without a selector fills the focused field, for unlabelled search boxes. `launch` with `"clear": true` starts at the root screen; `pull` with `"newest": true` waits for the newest glob match. Repeated runs stay safe: `ensure` taps only when the state differs, `if_absent` runs a block only when nothing matches, `wait` takes `checked` or `absent`, `scroll` takes `until`. A webview control without a label needs `shell` and `input tap`; only Obsidian does this, for the drawer's gear, assuming 1080x2340.
+Probe JSON uses `textContains` and `class` for the Python selectors `text_contains` and `class_name`. `assert_checked`, `ensure` and checked waits require an actual checkable control, not just a label. `ensure` taps only on a mismatch and waits for confirmation. `if_absent` also accepts an expected checked state. A plain `scroll` always swipes; use `uiu.workflows.scroll_to` to leave a visible target alone.
 
-Restore with a backup exports the current state first and stops if it matches; otherwise it prints the diff, writes an undo copy to `.state/ui/<package>/`, and refuses without `--force`. After the import it exports again and prints `restored` only on a match. Without a backup it pushes the stored file. A lock or biometrics gate blocks a recipe, so leave those apps off a driven phone. Exports compare by content, not bytes: `volatile` masked and `sort` ordered in JSON, zips member by member, so `task ui-verify` stays green.
+The shared picker waits for the DocumentsUI roots drawer, selects Downloads by title, waits for the drawer to close and selects the exact filename. It assumes English labels and the Google DocumentsUI resource IDs seen on the Samsung A56. OsmAnd's unlabelled drawer opener and Obsidian's gear and search field still use coordinates for a 1080×2340 screen. Allow for animation and import delays when adapting walks to another device. A `newest` pull accepts only one newly created matching file, never an old export.
+
+`uv run uiu restore` exports the current state first and stops if it matches. Otherwise it reports drift, saves the full original export at mode 0600, and refuses without `--force`. After importing it exports again and reports success only on a match. ZIPs compare by member content, not timestamps. **Restore-only recipes such as HeliBoard and OsmAnd push without a comparison, undo copy or post-import verification.** Back these up manually first. A lock or biometrics gate can block a walk.
 
 Write a walk by probing, not guessing:
 
 ```sh
-task ui-probe -- --launch dev.imranr.obtainium/.MainActivity --clear \
+uv run uiu probe --launch dev.imranr.obtainium/.MainActivity --clear \
   --tap '{"desc": "Settings"}' --tap '{"desc": "Import/export"}'
 ```
 

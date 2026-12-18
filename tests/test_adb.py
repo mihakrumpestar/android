@@ -1,12 +1,8 @@
-"""The adb wrapper: serial resolution, exit codes, and the read cache.
-
-The transport is adbutils, so the fake stands in at `androidctl.adb._client`
-and `androidctl.adb._devices` instead of at `subprocess.run`.
-"""
+"""Serial resolution, exit codes and caching with a fake adbutils transport."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pytest
 
@@ -25,28 +21,17 @@ class Reply:
     command: str = ""
 
 
+@dataclass(kw_only=True)
 class FakeAdbUtils:
-    """One adbutils device: the calls the wrapper makes, nothing more."""
-
-    def __init__(
-        self,
-        *,
-        features: str = "shell_v2,cmd,stat_v2",
-        reply: Reply | None = None,
-        error: Exception | None = None,
-        install_error: Exception | None = None,
-        serial: str = "SERIAL",
-        state: str = "device",
-    ) -> None:
-        self.serial = serial
-        self.state = state
-        self.features = features
-        self.reply = reply or Reply(stdout="", output="")
-        self.error = error
-        self.install_error = install_error
-        self.shells: list[tuple[str, bool]] = []
-        self.installs: list[tuple[str, list[str]]] = []
-        self.feature_calls = 0
+    serial: str = "SERIAL"
+    state: str = "device"
+    features: str = "shell_v2,cmd,stat_v2"
+    reply: Reply = field(default_factory=Reply)
+    error: Exception | None = None
+    install_error: Exception | None = None
+    shells: list[tuple[str, bool]] = field(default_factory=list)
+    installs: list[tuple[str, list[str]]] = field(default_factory=list)
+    feature_calls: int = 0
 
     def get_state(self) -> str:
         return self.state
@@ -70,35 +55,28 @@ class FakeAdbUtils:
             raise self.install_error
 
 
-def wire(monkeypatch, fake: FakeAdbUtils, devices: list[FakeAdbUtils] | None = None) -> None:
-    """Point the wrapper at one fake device, and at the list devices() reports."""
+@pytest.fixture
+def fake(monkeypatch):
+    fake = FakeAdbUtils()
     monkeypatch.setattr(adb, "_client", lambda serial: fake)
-    monkeypatch.setattr(adb, "_devices", lambda: devices if devices is not None else [fake])
+    monkeypatch.setattr(adb, "_devices", lambda: [fake])
+    return fake
 
 
-def test_a_serial_picks_the_only_attached_device(monkeypatch):
-    fake = FakeAdbUtils(serial="SERIAL")
-    wire(monkeypatch, fake)
-
+def test_a_serial_picks_the_only_attached_device(fake):
     assert Adb().serial == "SERIAL"
 
 
-def test_no_device_and_several_devices_are_refused(monkeypatch):
-    wire(monkeypatch, FakeAdbUtils(), devices=[])
-    with pytest.raises(AdbError, match="found 0"):
-        Adb()
-
-    two = [FakeAdbUtils(serial="A"), FakeAdbUtils(serial="B")]
-    monkeypatch.setattr(adb, "_devices", lambda: two)
-    with pytest.raises(AdbError, match="found 2"):
+@pytest.mark.parametrize("serials", [[], ["A", "B"]])
+def test_no_device_and_several_devices_are_refused(monkeypatch, serials):
+    monkeypatch.setattr(adb, "_devices", lambda: [FakeAdbUtils(serial=s) for s in serials])
+    with pytest.raises(AdbError, match=f"found {len(serials)}"):
         Adb()
 
 
 def test_unauthorised_devices_are_not_counted(monkeypatch):
-    unauthorised = FakeAdbUtils(serial="SERIAL", state="unauthorized")
-    attached = FakeAdbUtils(serial="OTHER", state="device")
-    wire(monkeypatch, attached, devices=[unauthorised, attached])
-
+    devices = [FakeAdbUtils(state="unauthorized"), FakeAdbUtils(serial="OTHER")]
+    monkeypatch.setattr(adb, "_devices", lambda: devices)
     assert Adb().serial == "OTHER"
 
 
@@ -111,82 +89,58 @@ def test_a_device_list_failure_is_an_adb_error(monkeypatch):
         Adb()
 
 
-def test_shell_keeps_the_exit_code_and_both_streams(monkeypatch):
-    fake = FakeAdbUtils(
-        reply=Reply(255, stdout="out\n", stderr="refused\n", output="out\nrefused\n")
-    )
-    wire(monkeypatch, fake)
-
+def test_shell_keeps_the_exit_code_and_both_streams(fake):
+    fake.reply = Reply(255, stdout="out\n", stderr="refused\n", output="out\nrefused\n")
     result = Adb("SERIAL").shell("pm disable-user --user 0 com.x")
-
     assert result == ShellResult(255, "out\n", "refused\n")
     assert not result.ok
     assert fake.shells == [("pm disable-user --user 0 com.x", True)]
 
 
-def test_shell_falls_back_without_shell_v2(monkeypatch):
-    fake = FakeAdbUtils(features="cmd,stat_v2", reply=Reply(1, output="merged\n"))
-    wire(monkeypatch, fake)
-
+def test_shell_falls_back_without_shell_v2(fake):
+    fake.features = "cmd,stat_v2"
+    fake.reply = Reply(1, output="merged\n")
     result = Adb("SERIAL").shell("true")
-
     assert result == ShellResult(1, "merged\n", "")
     assert fake.shells == [("true", False)]
 
 
-def test_features_are_asked_for_once_per_device(monkeypatch):
-    fake = FakeAdbUtils()
-    wire(monkeypatch, fake)
+def test_features_are_asked_for_once_per_device(fake):
     device = Adb("SERIAL")
-
     device.shell("true")
     device.shell("false")
-
     assert fake.feature_calls == 1
     assert [v2 for _, v2 in fake.shells] == [True, True]
 
 
-def test_shell_turns_a_transport_failure_into_code_minus_one(monkeypatch):
-    fake = FakeAdbUtils(error=adb.adbutils.AdbError("adb is gone"))
-    wire(monkeypatch, fake)
-
+def test_shell_turns_a_transport_failure_into_code_minus_one(fake):
+    fake.error = adb.adbutils.AdbError("adb is gone")
     result = Adb("SERIAL").shell("true")
-
     assert result.code == -1
     assert "adb is gone" in result.err
 
 
-def test_run_installs_through_the_device_and_reports_a_refusal(monkeypatch):
-    fake = FakeAdbUtils(
-        install_error=adb.adbutils.AdbInstallError("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]")
-    )
-    wire(monkeypatch, fake)
-
+def test_run_installs_through_the_device_and_reports_a_refusal(fake):
+    failure = "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"
+    fake.install_error = adb.adbutils.AdbInstallError(failure)
     with pytest.raises(AdbError, match="INSTALL_FAILED_UPDATE_INCOMPATIBLE") as caught:
         Adb("SERIAL").run("install", "-r", "/tmp/app.apk")
     assert str(caught.value).startswith("adb install -r /tmp/app.apk: ")
     assert fake.installs == [("/tmp/app.apk", ["-r"])]
 
 
-def test_run_install_succeeds_without_output(monkeypatch):
-    fake = FakeAdbUtils()
-    wire(monkeypatch, fake)
-
+def test_run_install_succeeds_without_output(fake):
     assert Adb("SERIAL").run("install", "-r", "/tmp/app.apk") == ""
     assert fake.installs == [("/tmp/app.apk", ["-r"])]
 
 
-def test_run_refuses_a_command_it_does_not_understand(monkeypatch):
-    fake = FakeAdbUtils()
-    wire(monkeypatch, fake)
-
+def test_run_refuses_a_command_it_does_not_understand(fake):
     with pytest.raises(AdbError, match="only `install -r <path>` is supported"):
         Adb("SERIAL").run("push", "/tmp/a", "/sdcard/a")
     assert fake.installs == []
 
 
-def test_the_device_handle_is_created_once_and_lazily(monkeypatch):
-    fake = FakeAdbUtils()
+def test_the_device_handle_is_created_once_and_lazily(monkeypatch, fake):
     clients = []
 
     def client(serial: str) -> FakeAdbUtils:
@@ -203,9 +157,8 @@ def test_the_device_handle_is_created_once_and_lazily(monkeypatch):
     assert clients == ["SERIAL"]
 
 
-def test_read_is_cached_until_a_write_clears_it(monkeypatch):
-    fake = FakeAdbUtils(reply=Reply(stdout="value"))
-    wire(monkeypatch, fake)
+def test_read_is_cached_until_a_write_clears_it(fake):
+    fake.reply = Reply(stdout="value")
     device = Adb("SERIAL")
 
     assert device.read("settings get system x") == "value"
@@ -217,19 +170,15 @@ def test_read_is_cached_until_a_write_clears_it(monkeypatch):
     assert len(fake.shells) == 3
 
 
-def test_read_raises_with_the_device_message(monkeypatch):
-    fake = FakeAdbUtils(reply=Reply(1, stderr="no such setting"))
-    wire(monkeypatch, fake)
-
+def test_read_raises_with_the_device_message(fake):
+    fake.reply = Reply(1, stderr="no such setting")
     with pytest.raises(AdbError, match="no such setting"):
         Adb("SERIAL").read("settings get system x")
 
 
-def test_reads_of_different_commands_share_the_cache(monkeypatch):
-    fake = FakeAdbUtils(reply=Reply(stdout="value"))
-    wire(monkeypatch, fake)
+def test_reads_of_different_commands_share_the_cache(fake):
+    fake.reply = Reply(stdout="value")
     device = Adb("SERIAL")
-
     device.read("a")
     device.read("b")
     device.read("a")

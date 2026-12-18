@@ -1,6 +1,7 @@
 """Fossify Phone: default dialer with silent dialpad buttons."""
 
-from uiu.dsl import app, ensure, if_absent, scroll, shell, tap, wait
+from uiu.dsl import app, ensure, if_absent, shell, wait
+from uiu.workflows import scroll_to, tap_when_ready
 
 _PACKAGE = "org.fossify.phone"
 _LAUNCHER = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
@@ -11,9 +12,7 @@ _BEEPS = f"{_PACKAGE}:id/settings_dialpad_beeps"
 
 APP = app(
     package=_PACKAGE,
-    roles={
-        "android.app.role.DIALER": "Fossify Phone is the dialer",
-    },
+    roles={"android.app.role.DIALER": "Fossify Phone is the dialer"},
     setup=[
         # Fossify switches launcher aliases when its icon color changes.
         shell(
@@ -26,16 +25,14 @@ APP = app(
         if_absent(
             id=_SETTINGS,
             steps=[
-                wait(desc="More options"),
-                tap(desc="More options"),
-                wait(id=_TITLE, text="Settings"),
-                tap(id=_TITLE, text="Settings"),
+                *tap_when_ready(desc="More options"),
+                *tap_when_ready(id=_TITLE, text="Settings"),
             ],
         ),
         wait(id=_SETTINGS),
-        if_absent(id=_VIBRATION, steps=[scroll("down", times=5, until={"id": _VIBRATION})]),
+        scroll_to(id=_VIBRATION, times=5),
         ensure(False, id=_VIBRATION),
-        if_absent(id=_BEEPS, steps=[scroll("down", times=5, until={"id": _BEEPS})]),
+        scroll_to(id=_BEEPS, times=5),
         ensure(False, id=_BEEPS),
     ],
 )

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import ast
 import re
-from pathlib import Path
 
 import pytest
+from support import REPO
 
 from androidctl import debloat
 from androidctl.adb import AdbError, ShellResult
 
-REPO = Path(__file__).resolve().parent.parent
 ROLE = "cmd role get-role-holders android.app.role."
 ROLES = ["HOME", "DIALER", "SMS", "BROWSER", "ASSISTANT", "EMERGENCY", "WALLET"]
+HOME = (
+    "cmd package query-activities --components "
+    "-a android.intent.action.MAIN -c android.intent.category.HOME"
+)
 
 
 class FakeDevice:
@@ -33,9 +36,7 @@ class FakeDevice:
 
     def shell(self, command: str) -> ShellResult:
         self.shells.append(command)
-        if command in self.results:
-            return self.results[command]
-        return ShellResult(0, self.replies.get(command, ""), "")
+        return self.results.get(command, ShellResult(0, self.replies.get(command, ""), ""))
 
     def run(self, *args: str) -> str:
         return self.replies[" ".join(args)]
@@ -74,10 +75,7 @@ DATA_APP_LINE = (
     ("out", "want"),
     [
         (DATA_APP_LINE, {"android.autoinstalls.config.samsung": "data/app"}),
-        (
-            "package:/system/priv-app/Foo/Foo.apk=com.foo",
-            {"com.foo": "system/priv-app"},
-        ),
+        ("package:/system/priv-app/Foo/Foo.apk=com.foo", {"com.foo": "system/priv-app"}),
         (
             "package:/apex/com.android.runtime@1/apex.apk=com.android.runtime",
             {"com.android.runtime": "apex"},
@@ -96,8 +94,7 @@ def test_package_names_accept_plain_ids(name: str):
 
 # Names reach `adb shell`, so anything with shell metacharacters must fail.
 @pytest.mark.parametrize(
-    "name",
-    ["com.a;reboot", "com.evil$(id)", "com.a b", "com.a|b", "com.a\nb"],
+    "name", ["com.a;reboot", "com.evil$(id)", "com.a b", "com.a|b", "com.a\nb"]
 )
 def test_package_names_reject_shell_syntax(name: str):
     assert not debloat.valid_package(name)
@@ -110,28 +107,21 @@ def test_mutate_rejects_a_shell_injection_attempt():
     assert device.shells == []
 
 
-def test_mutate_returns_the_device_message():
+@pytest.mark.parametrize(
+    "package, reply, ok",
+    [
+        ("com.egg", ShellResult(0, "Package com.egg new state: disabled-user\n", ""), True),
+        (
+            "com.phone",
+            ShellResult(255, "", "java.lang.SecurityException: protected package\n"),
+            False,
+        ),
+    ],
+)
+def test_mutate_returns_success_or_refusal_with_device_message(package, reply, ok):
     device = FakeDevice()
-    device.answer(
-        "pm disable-user --user 0 com.egg",
-        out="Package com.egg new state: disabled-user\n",
-    )
-    assert debloat.mutate(device, "disable-user", "com.egg") == (
-        True,
-        "Package com.egg new state: disabled-user",
-    )
-
-
-def test_mutate_reports_a_refusal_without_raising():
-    device = FakeDevice()
-    device.answer(
-        "pm disable-user --user 0 com.phone",
-        code=255,
-        err="java.lang.SecurityException: protected package\n",
-    )
-    ok, message = debloat.mutate(device, "disable-user", "com.phone")
-    assert not ok
-    assert message == "java.lang.SecurityException: protected package"
+    device.results[f"pm disable-user --user 0 {package}"] = reply
+    assert debloat.mutate(device, "disable-user", package) == (ok, (reply.out or reply.err).strip())
 
 
 def test_mutate_raises_on_a_transport_failure():
@@ -160,17 +150,17 @@ def test_state_of_treats_a_missing_key_as_absent():
 
 
 def test_explain_finds_the_reason_not_the_stack_tail():
-    refused = (
-        "Exception occurred while executing 'disable-user':\n"
-        "java.lang.SecurityException: [Theme] Cannot disable a protected package:"
-        " com.samsung.android.themestore\n"
-        "\tat com.android.server.wm.Task.m(Task.java:33)\n"
-        "\tat android.os.Binder.execTransact(Binder.java:1359)"
-    )
-    assert debloat.explain(refused) == (
+    reason = (
         "java.lang.SecurityException: [Theme] Cannot disable a protected package:"
         " com.samsung.android.themestore"
     )
+    refused = (
+        "Exception occurred while executing 'disable-user':\n"
+        f"{reason}\n"
+        "\tat com.android.server.wm.Task.m(Task.java:33)\n"
+        "\tat android.os.Binder.execTransact(Binder.java:1359)"
+    )
+    assert debloat.explain(refused) == reason
 
 
 def test_explain_finds_the_root_only_failure():
@@ -178,14 +168,9 @@ def test_explain_finds_the_root_only_failure():
     assert "only root can delete system app" in message
 
 
-def test_explain_keeps_the_success_line():
-    assert debloat.explain("Package com.android.egg new state: disabled-user\n") == (
-        "Package com.android.egg new state: disabled-user"
-    )
-
-
-def test_explain_of_nothing_is_nothing():
-    assert debloat.explain("") == ""
+@pytest.mark.parametrize("line", ["Package com.android.egg new state: disabled-user\n", ""])
+def test_explain_keeps_the_success_line_or_empty_reply(line):
+    assert debloat.explain(line) == line.rstrip()
 
 
 def test_states_reads_enabled_and_disabled_lists():
@@ -242,21 +227,28 @@ def test_role_holders_reads_every_role_in_order():
     assert device.shells == [ROLE + role for role in ROLES]
 
 
-def test_role_holders_raises_on_a_transport_failure():
+@pytest.mark.parametrize(
+    "query, command, action",
+    [
+        (debloat.role_holders, ROLE + "HOME", "reading HOME role"),
+        (debloat.launchers, HOME, "querying launchers"),
+        (debloat.keyboard, "settings get secure default_input_method", "reading default keyboard"),
+        (debloat.crashes, "logcat -d -b crash", "reading crash buffer"),
+        (debloat.boot_completed, "getprop sys.boot_completed", "reading sys.boot_completed"),
+    ],
+)
+def test_transport_failure_names_the_query(query, command, action):
     device = FakeDevice()
-    device.answer(ROLE + "HOME", code=-1, err="device offline")
-    with pytest.raises(AdbError):
-        debloat.role_holders(device)
+    device.answer(command, code=-1, err="device offline")
+    with pytest.raises(AdbError) as caught:
+        query(device)
+    assert str(caught.value) == f"{action}: device offline"
 
 
 def test_launchers_keeps_top_level_components_only():
-    command = (
-        "cmd package query-activities --components "
-        "-a android.intent.action.MAIN -c android.intent.category.HOME"
-    )
-    device = FakeDevice({command: "  package: com.a/.Main\ncom.b/com.b.Home\n"})
+    device = FakeDevice({HOME: "  package: com.a/.Main\ncom.b/com.b.Home\n"})
     assert debloat.launchers(device) == ["com.b"]
-    assert device.shells == [command]
+    assert device.shells == [HOME]
 
 
 @pytest.mark.parametrize(

@@ -1,12 +1,7 @@
-"""Facts from a connected phone, and the one reversible write this tool allows.
+"""Inspect packages and reversibly disable or enable them for the owner (user 0).
 
-A package is one installed app. User 0 is the owner profile, the account of the
-person holding the phone, as opposed to a work profile. A role is a system job
-such as the home screen or the SMS app.
-
-The only write is `pm disable-user --user 0 <pkg>` and its inverse
-`pm enable --user 0 <pkg>`. Removing an app is deliberately absent: it can
-delete an APK from /data/app that `cmd package install-existing` cannot restore.
+Removing an app can delete an APK from /data/app that `cmd package install-existing`
+cannot restore.
 """
 
 from __future__ import annotations
@@ -14,10 +9,8 @@ from __future__ import annotations
 import json
 import re
 
-from androidctl.adb import AdbError, Device
+from androidctl.adb import AdbError, Device, ShellResult
 
-# Package states as `pm list packages -e/-d` reports them. Absent means the
-# device does not list the package at all.
 ENABLED = "enabled"
 DISABLED = "disabled"
 ABSENT = "absent"
@@ -41,7 +34,6 @@ _LAUNCHER_QUERY = (
 
 
 def valid_package(name: str) -> bool:
-    """Whether name is a plain Android package id."""
     return _PACKAGE.fullmatch(name) is not None
 
 
@@ -58,71 +50,47 @@ def tier(path: str) -> str:
 
 
 def parse_tiers(out: str) -> dict[str, str]:
-    """Read `package:<path>=<name>` lines into name -> partition.
-
-    The split is at the last `=` because a /data/app path contains `==`.
-    """
+    """Split `package:<path>=<name>` at the last `=` because /data/app paths contain `==`."""
     found: dict[str, str] = {}
     for line in out.split("\n"):
         body = line.strip()
         if not body.startswith("package:"):
             continue
-        path, separator, name = body[len("package:") :].rpartition("=")
-        if not separator or not valid_package(name):
-            continue
-        found[name] = tier(path)
+        path, separator, name = body.removeprefix("package:").rpartition("=")
+        if separator and valid_package(name):
+            found[name] = tier(path)
     return found
 
 
 def states(device: Device) -> dict[str, str]:
-    """Package name -> enabled or disabled, as the device lists them."""
     found: dict[str, str] = {}
     for flag, state in (("-e", ENABLED), ("-d", DISABLED)):
         out = device.read(f"pm list packages {flag}")
         for line in out.split("\n"):
             if line.startswith("package:"):
-                found[line[len("package:") :].strip()] = state
+                found[line.removeprefix("package:").strip()] = state
     return found
 
 
 def installed(device: Device) -> set[str]:
-    """Packages present for user 0.
-
-    `pm list packages` without --user covers every user, so an app installed
-    only in a work profile would pass a skip check and then fail against user 0.
-    """
+    """Exclude work-profile-only apps: they would pass a skip check but fail for user 0."""
     out = device.read("pm list packages --user 0")
-    found: set[str] = set()
-    for line in out.split("\n"):
-        body = line.strip()
-        if body.startswith("package:"):
-            found.add(body[len("package:") :])
-    return found
+    lines = map(str.strip, out.split("\n"))
+    return {line.removeprefix("package:") for line in lines if line.startswith("package:")}
 
 
 def state_of(states: dict[str, str], package: str) -> str:
-    """One package's state, with a missing key reading as absent.
-
-    A preview that claimed it would disable a package the device does not have
-    would be a lie.
-    """
+    """Never preview a change to an absent package."""
     state = states.get(package, "")
     return state if state in (ENABLED, DISABLED) else ABSENT
 
 
 def tiers(device: Device) -> dict[str, str]:
-    """Package name -> partition, taken from the installed APK path."""
     return parse_tiers(device.read("pm list packages -f"))
 
 
 def package_facts(device: Device) -> tuple[dict[str, str], dict[str, int]]:
-    """Shared uid and target SDK per package, from one `dumpsys package` dump.
-
-    The dump is about 118k lines, so reading it twice would cost a second for
-    the same data. A shared uid groups apps that run as one Linux user. A target
-    SDK far behind the OS suggests an abandoned app, which is a hint rather than
-    a guarantee.
-    """
+    """Read shared UIDs and target SDKs together to avoid a second large dump."""
     out = device.read("dumpsys package")
     matches = list(_HEADER.finditer(out))
     uids: dict[str, str] = {}
@@ -137,92 +105,60 @@ def package_facts(device: Device) -> tuple[dict[str, str], dict[str, int]]:
     return uids, sdks
 
 
-def role_holders(device: Device) -> dict[str, str]:
-    """Role name -> holding package, empty when nobody holds the role.
+def _shell(device: Device, command: str, action: str = "") -> ShellResult:
+    """Only transport failures raise. Device refusals may carry useful output."""
+    result = device.shell(command)
+    if result.code == -1:
+        raise AdbError(f"{action or command}: {result.err.strip()}")
+    return result
 
-    A role this firmware does not know and an empty role look the same, so only
-    a transport failure is an error.
-    """
+
+def role_holders(device: Device) -> dict[str, str]:
+    """Unknown roles and roles without a holder both read as empty."""
     holders: dict[str, str] = {}
     for role in ("HOME", "DIALER", "SMS", "BROWSER", "ASSISTANT", "EMERGENCY", "WALLET"):
-        result = device.shell(f"cmd role get-role-holders android.app.role.{role}")
-        if result.code == -1:
-            raise AdbError(f"reading {role} role: {result.err.strip()}")
-        holder = ""
-        if result.ok:
-            lines = result.out.strip().split("\n")
-            if lines[0]:
-                holder = lines[0].strip()
-        holders[role] = holder
+        command = f"cmd role get-role-holders android.app.role.{role}"
+        result = _shell(device, command, f"reading {role} role")
+        holders[role] = result.out.strip().partition("\n")[0].strip() if result.ok else ""
     return holders
 
 
 def launchers(device: Device) -> list[str]:
-    """Every package that offers a HOME activity, so it can act as home screen."""
-    result = device.shell(_LAUNCHER_QUERY)
-    if result.code == -1:
-        raise AdbError(f"querying launchers: {result.err.strip()}")
-    found: list[str] = []
-    for line in result.out.split("\n"):
-        if "/" in line and not line.startswith(" "):
-            found.append(line.split("/", 1)[0])
-    return found
+    lines = _shell(device, _LAUNCHER_QUERY, "querying launchers").out.split("\n")
+    return [line.partition("/")[0] for line in lines if "/" in line and not line.startswith(" ")]
 
 
 def keyboard(device: Device) -> str:
-    """The default keyboard package, or "" when none is set."""
-    result = device.shell("settings get secure default_input_method")
-    if result.code == -1:
-        raise AdbError(f"reading default keyboard: {result.err.strip()}")
-    out = result.out.strip()
-    if out in ("", "null"):
-        return ""
-    return out.split("/", 1)[0]
+    command = "settings get secure default_input_method"
+    out = _shell(device, command, "reading default keyboard").out.strip()
+    return "" if out == "null" else out.partition("/")[0]
 
 
 def crashes(device: Device) -> int:
     """FATAL EXCEPTION entries in the crash buffer, which is historical."""
-    result = device.shell("logcat -d -b crash")
-    if result.code == -1:
-        raise AdbError(f"reading crash buffer: {result.err.strip()}")
-    return result.out.count("FATAL EXCEPTION")
+    out = _shell(device, "logcat -d -b crash", "reading crash buffer").out
+    return out.count("FATAL EXCEPTION")
 
 
 def boot_completed(device: Device) -> bool:
-    """Whether the device finished booting."""
-    result = device.shell("getprop sys.boot_completed")
-    if result.code == -1:
-        raise AdbError(f"reading sys.boot_completed: {result.err.strip()}")
+    result = _shell(device, "getprop sys.boot_completed", "reading sys.boot_completed")
     return result.out.strip() == "1"
 
 
 def mutate(device: Device, verb: str, package: str) -> tuple[bool, str]:
-    """Run `pm <verb> --user 0 <pkg>` and return the device's own message.
-
-    Success means the command was accepted, not that the state changed. A
-    refusal is data, not an exception: its message is the useful part.
-    """
+    """Success means the command was accepted, not that the state changed."""
     if not valid_package(package):
         raise ValueError(f"not a package name: {json.dumps(package)}")
-    result = device.shell(f"pm {verb} --user 0 {package}")
-    if result.code == -1:
-        raise AdbError(f"pm {verb} --user 0 {package}: {result.err.strip()}")
-    return result.code == 0, explain(result.out + result.err)
+    result = _shell(device, f"pm {verb} --user 0 {package}")
+    return result.ok, explain(result.out + result.err)
 
 
 def explain(raw: str) -> str:
-    """Pick the sentence a person needs out of a `pm` refusal.
-
-    A refusal opens with "Exception occurred while executing", then a stack
-    trace whose last line is always a Binder frame. Neither says why. The reason
-    is the line carrying the exception class or the platform's Failure message.
-    """
+    """Prefer the exception or Failure message over a generic prefix or Binder frame."""
     prefix = ""
     for line in raw.split("\n"):
         line = line.strip()
-        if not line:
-            continue
-        if line.startswith("at "):
+        if not line or line.startswith("at "):
             continue
         if line.startswith("Exception occurred while executing"):
             prefix = line
@@ -234,10 +170,8 @@ def explain(raw: str) -> str:
 
 
 def disable(device: Device, package: str) -> tuple[bool, str]:
-    """Turn a package off for user 0 without removing it."""
     return mutate(device, "disable-user", package)
 
 
 def enable(device: Device, package: str) -> tuple[bool, str]:
-    """Reverse disable."""
     return mutate(device, "enable", package)

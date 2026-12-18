@@ -9,6 +9,9 @@ import pytest
 from uiu import artifacts
 from uiu.split import SplitError, merge_export, parse_selection, split_export
 
+BANK = "apps[id=bank]"
+DUPLICATES = b'{"apps":[{"id":"bank","name":"one"},{"id":"bank","name":"two"}]}'
+
 
 @pytest.mark.parametrize(
     ("field", "path", "key", "value"),
@@ -32,23 +35,27 @@ def test_selection_rejects_malformed(field):
         parse_selection(field)
 
 
-def test_value_goes_to_the_overlay_and_the_public_half_is_zeroed():
-    body = artifacts.dumps({"token": "secret", "keep": 1})
-    result = split_export(body, ["token"])
-    assert json.loads(result.public) == {"token": "", "keep": 1}
-    assert json.loads(result.private) == {"token": "secret"}
+@pytest.mark.parametrize(
+    ("field", "original", "public", "private"),
+    [
+        ("token", {"token": "secret", "keep": 1}, {"token": "", "keep": 1}, {"token": "secret"}),
+        (
+            BANK,
+            {"apps": [{"id": "a", "name": "A"}, {"id": "bank", "name": "B"}]},
+            {"apps": [{"id": "a", "name": "A"}]},
+            {"apps": [{"id": "bank", "name": "B"}]},
+        ),
+    ],
+)
+def test_split_zeroes_fields_or_lifts_whole_entries(field, original, public, private):
+    result = split_export(artifacts.dumps(original), [field])
+    assert json.loads(result.public) == public
+    assert json.loads(result.private) == private
 
 
 def test_a_zero_value_stays_out_of_the_overlay():
     body = artifacts.dumps({"token": "", "keep": 1})
     assert split_export(body, ["token"]).private == b"{}\n"
-
-
-def test_identity_selector_lifts_one_entry():
-    body = artifacts.dumps({"apps": [{"id": "a", "name": "A"}, {"id": "bank", "name": "B"}]})
-    result = split_export(body, ["apps[id=bank]"])
-    assert json.loads(result.public) == {"apps": [{"id": "a", "name": "A"}]}
-    assert json.loads(result.private) == {"apps": [{"id": "bank", "name": "B"}]}
 
 
 def test_several_identity_selectors_share_the_overlay_list():
@@ -57,16 +64,40 @@ def test_several_identity_selectors_share_the_overlay_list():
     assert [item["id"] for item in json.loads(result.private)["apps"]] == ["a", "c"]
 
 
-def test_missing_entry_is_an_error():
-    body = artifacts.dumps({"apps": [{"id": "a"}]})
-    with pytest.raises(SplitError, match="matches nothing"):
-        split_export(body, ["apps[id=bank]"])
+@pytest.mark.parametrize(
+    ("data", "selector", "error"),
+    [
+        ({"apps": [{"id": "a"}]}, BANK, "matches nothing"),
+        ({"apps": "not a list"}, "apps[id=a]", "names a value"),
+        ({"apps": [{"token": "t1"}, {"token": "t2"}]}, "apps.token", "cannot cross a list"),
+        ({"groups": [{"apps": [{"id": "x"}, {"id": "y"}]}]}, "groups.apps[id=x]", "crosses a list"),
+    ],
+)
+def test_split_rejects_invalid_selection(data, selector, error):
+    with pytest.raises(SplitError, match=error):
+        split_export(artifacts.dumps(data), [selector])
 
 
-def test_value_path_that_names_a_list_is_an_error():
-    body = artifacts.dumps({"apps": "not a list"})
-    with pytest.raises(SplitError, match="names a value"):
-        split_export(body, ["apps[id=a]"])
+@pytest.mark.parametrize("body", [b"{}", b'{"apps":[]}', b'{"apps":[{"id":"other"}]}'])
+def test_comparison_can_report_a_missing_identity_without_inventing_it(body):
+    result = split_export(body, [BANK], allow_missing=True)
+    assert result.missing_private == (BANK,)
+    assert json.loads(result.public) == json.loads(body)
+    assert json.loads(result.private) == {}
+
+
+@pytest.mark.parametrize("allow_missing", [True, False])
+def test_split_rejects_duplicate_selected_identities(allow_missing):
+    with pytest.raises(SplitError, match="duplicate"):
+        split_export(DUPLICATES, [BANK], allow_missing=allow_missing)
+
+
+@pytest.mark.parametrize("side", ["public", "private"])
+def test_merge_refuses_duplicate_identities_in_either_half(side):
+    pair = {"public": b'{"apps":[]}', "private": b'{"apps":[{"id":"bank"}]}'}
+    pair[side] = DUPLICATES
+    with pytest.raises(SplitError, match="duplicate"):
+        merge_export(pair["public"], pair["private"], [BANK])
 
 
 def test_non_json_artifact_is_an_error():
@@ -77,21 +108,24 @@ def test_non_json_artifact_is_an_error():
 def test_merge_puts_values_and_entries_back():
     public = artifacts.dumps({"token": "", "apps": [{"id": "a"}]})
     private = artifacts.dumps({"token": "secret", "apps": [{"id": "bank"}]})
-    merged = json.loads(merge_export(public, private, ["token", "apps[id=bank]"]))
+    merged = json.loads(merge_export(public, private, ["token", BANK]))
     assert merged == {"token": "secret", "apps": [{"id": "a"}, {"id": "bank"}]}
 
 
 def test_merge_replaces_an_entry_already_present():
     public = artifacts.dumps({"apps": [{"id": "bank", "name": "old"}]})
     private = artifacts.dumps({"apps": [{"id": "bank", "name": "new"}]})
-    merged = json.loads(merge_export(public, private, ["apps[id=bank]"]))
+    merged = json.loads(merge_export(public, private, [BANK]))
     assert merged == {"apps": [{"id": "bank", "name": "new"}]}
 
 
-def test_merge_refuses_a_missing_entry():
-    public = artifacts.dumps({"apps": [{"id": "a"}]})
+@pytest.mark.parametrize(
+    ("data", "field"),
+    [({"apps": [{"id": "a"}]}, BANK), ({"settings": {"token": "live"}}, "settings.token")],
+)
+def test_merge_requires_selected_entries_and_nonzero_values(data, field):
     with pytest.raises(SplitError, match="needs the private overlay"):
-        merge_export(public, b"{}\n", ["apps[id=bank]"])
+        merge_export(artifacts.dumps(data), b"{}\n", [field])
 
 
 def test_round_trip_is_lossless():
@@ -101,33 +135,15 @@ def test_round_trip_is_lossless():
             "apps": [{"id": "a"}, {"id": "bank", "name": "B"}],
         }
     )
-    fields = ["data.location.value", "apps[id=bank]"]
+    fields = ["data.location.value", BANK]
     result = split_export(body, fields)
     assert merge_export(result.public, result.private, fields) == body
-
-
-def test_plain_path_that_crosses_a_list_is_refused():
-    body = artifacts.dumps({"apps": [{"token": "t1"}, {"token": "t2"}]})
-    with pytest.raises(SplitError, match="cannot cross a list"):
-        split_export(body, ["apps.token"])
-
-
-def test_identity_selector_inside_a_list_is_refused():
-    body = artifacts.dumps({"groups": [{"apps": [{"id": "x"}, {"id": "y"}]}]})
-    with pytest.raises(SplitError, match="crosses a list"):
-        split_export(body, ["groups.apps[id=x]"])
 
 
 def test_unmatched_plain_path_is_reported_not_fatal():
     result = split_export(artifacts.dumps({"keep": 1}), ["data.location.value"])
     assert result.unmatched == ("data.location.value",)
     assert json.loads(result.public) == {"keep": 1}
-
-
-def test_merge_refuses_a_non_zero_value_the_overlay_lacks():
-    public = artifacts.dumps({"settings": {"token": "live"}})
-    with pytest.raises(SplitError, match="needs the private overlay"):
-        merge_export(public, b"{}\n", ["settings.token"])
 
 
 def test_merge_allows_a_zero_value_the_overlay_lacks():

@@ -48,24 +48,17 @@ VALID = {
 }
 
 
-def recipe_from(mapping: dict) -> Recipe:
-    """Build a recipe from the dict form tests use for mutations.
+def _recipe_fields(mapping: dict) -> dict[str, Any]:
+    fields = {key: mapping.get(key, "") for key in ("package", "artifact")}
+    for key in ("volatile", "omit", "redact", "private", "sort"):
+        fields[key] = mapping.get(key, [])
+    for key in ("backup", "restore", "setup"):
+        fields[key] = [parse_step(step) for step in mapping.get(key, [])]
+    return fields
 
-    Data files are Python now, but a test that changes one field reads better as
-    a dict than as a string of code.
-    """
-    return build(
-        package=mapping.get("package", ""),
-        artifact=mapping.get("artifact", ""),
-        volatile=mapping.get("volatile", []),
-        omit=mapping.get("omit", []),
-        redact=mapping.get("redact", []),
-        private=mapping.get("private", []),
-        sort=mapping.get("sort", []),
-        backup=[parse_step(step) for step in mapping.get("backup", [])],
-        restore=[parse_step(step) for step in mapping.get("restore", [])],
-        setup=[parse_step(step) for step in mapping.get("setup", [])],
-    )
+
+def recipe_from(mapping: dict) -> Recipe:
+    return build(**_recipe_fields(mapping))
 
 
 def _pairs(raw: dict | None) -> dict[str, tuple[str, str]]:
@@ -74,29 +67,15 @@ def _pairs(raw: dict | None) -> dict[str, tuple[str, str]]:
 
 
 def app_from(mapping: dict[str, Any]) -> App:
-    """Build an app from the dict form tests use for mutations.
-
-    The app file is Python now, but a test that changes one field reads better
-    as a dict than as a string of code. JSON turns every tuple into a list, so
-    the device-state pairs are restored here.
-    """
+    """Rebuild device-state tuples after a JSON round trip."""
     doze = mapping.get("doze")
     return build_app(
-        package=mapping.get("package", ""),
+        **_recipe_fields(mapping),
         install=mapping.get("install"),
         permissions=_pairs(mapping.get("permissions")),
         appops=_pairs(mapping.get("appops")),
         roles=mapping.get("roles", {}),
         doze=tuple(doze) if doze is not None else None,
-        artifact=mapping.get("artifact", ""),
-        backup=[parse_step(step) for step in mapping.get("backup", [])],
-        restore=[parse_step(step) for step in mapping.get("restore", [])],
-        setup=[parse_step(step) for step in mapping.get("setup", [])],
-        volatile=mapping.get("volatile", []),
-        omit=mapping.get("omit", []),
-        redact=mapping.get("redact", []),
-        private=mapping.get("private", []),
-        sort=mapping.get("sort", []),
     )
 
 
@@ -155,6 +134,23 @@ def xml_screen(*nodes: str) -> str:
         + "".join(nodes)
         + "</hierarchy>"
     )
+
+
+def screen(text="", **attrs):
+    return xml_screen(xml_node(text=text, **attrs))
+
+
+class FakeClock:
+    """Advance polling deadlines by the requested delays, not by reading the clock."""
+
+    def __init__(self) -> None:
+        self.slept = 0.0
+
+    def sleep(self, seconds: float) -> None:
+        self.slept += seconds
+
+    def monotonic(self) -> float:
+        return self.slept
 
 
 class FakeDevice:

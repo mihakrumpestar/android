@@ -1,11 +1,8 @@
-"""Profile parsing, store routing, command builders and device parsers.
-
-Ported from internal/profile/profile_test.go and internal/profile/apps_test.go.
-"""
+"""Profile parsing, store routing, command builders and device parsers."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import subprocess
 
 import pytest
 from support import REPO
@@ -13,7 +10,6 @@ from support import REPO
 from androidctl.adb import AdbError, ShellResult
 from androidctl.commands import load_policy
 from androidctl.profile import (
-    _BULK_MARK,
     DEVICE_CONFIG,
     KV,
     SETTINGS,
@@ -31,15 +27,6 @@ from androidctl.profile import (
     StandbyStore,
     State,
     Store,
-    _parse_app_links,
-    _parse_app_op,
-    _parse_device_idle,
-    _parse_domain_state,
-    _parse_locales,
-    _parse_permission,
-    _parse_role,
-    _parse_selection_state,
-    _parse_standby,
     equivalent,
     key,
     packages,
@@ -54,14 +41,22 @@ from androidctl.profile import (
     section_store,
     store_for,
 )
+from androidctl.profile_parsers import (
+    _parse_app_links,
+    _parse_app_op,
+    _parse_device_idle,
+    _parse_domain_state,
+    _parse_locales,
+    _parse_permission,
+    _parse_role,
+    _parse_selection_state,
+    _parse_standby,
+)
+from androidctl.profile_reads import _BULK_MARK
 
 
 class FakeDevice:
-    """A device that answers reads by command and records every shell call.
-
-    A command joined by `; echo MARK` is answered the way a shell would: each
-    part looked up on its own, its output followed by the marker line.
-    """
+    """Record each shell call but answer batched reads one command at a time."""
 
     serial = "fake"
 
@@ -91,147 +86,82 @@ class FakeDevice:
         self.reads.append(command)
         if self.read_error is not None:
             raise AdbError(self.read_error)
-        if f"; echo {_BULK_MARK}" in command:
-            return self._script(command)
-        return self.answers.get(command, "")
-
-    def _script(self, command: str) -> str:
-        """Answer a `;`-joined script of reads and `echo MARK` lines."""
-        out: list[str] = []
-        statement: list[str] = []
-        for part in command.split(";"):
-            part = part.strip()
-            if part == f"echo {_BULK_MARK}":
-                if statement:
-                    out.append(self.answers.get("; ".join(statement), ""))
-                    statement = []
-                out.append(_BULK_MARK + "\n")
-                continue
-            statement.append(part)
-        if statement:
-            out.append(self.answers.get("; ".join(statement), ""))
-        return "".join(out)
+        parts = command.split(f" && echo {_BULK_MARK} && ")
+        return f"{_BULK_MARK}\n".join(self.answers.get(part, "") for part in parts)
 
 
-def check_command(build: Callable[[], str], want: str | None, want_error: str | None) -> None:
-    if want_error is not None:
-        with pytest.raises(ProfileError) as caught:
-            build()
-        assert want_error in str(caught.value)
-        return
-    assert build() == want
+APP = "com.example.app"
+CAMERA = f"{APP}:android.permission.CAMERA"
+DOMAIN = f"{APP}:foo-bar.example"
+WILDCARD = f"{APP}:*.discord.com"
+SMS = "android.app.role.SMS"
+HOME = "android.app.role.HOME"
 
 
 @pytest.mark.parametrize(
-    ("text", "want", "want_error"),
+    ("text", "want"),
     [
-        pytest.param(
+        (
             '# leading\n[system]\na = "1"   # first\n\n[secure]\nb = "2"  # second\n',
-            [
-                Entry("system", "a", "1", "first"),
-                Entry("secure", "b", "2", "second"),
-            ],
-            None,
-            id="sections and comments",
+            [Entry("system", "a", "1", "first"), Entry("secure", "b", "2", "second")],
         ),
-        pytest.param(
-            '[system]\na = "1"   # why: because\n',
-            [Entry("system", "a", "1", "because")],
-            None,
-            id="why prefix is stripped",
-        ),
-        pytest.param(
-            '[secure]\na = ""   # nothing\n',
-            [Entry("secure", "a", "", "nothing")],
-            None,
-            id="empty value allowed",
-        ),
-        pytest.param('[system]\na = "1"\n', None, "no trailing # reason", id="missing reason"),
-        pytest.param("[system]\na = 1   # x\n", None, "must be quoted", id="unquoted value"),
-        pytest.param('a = "1"   # x\n', None, "before any [namespace]", id="entry before section"),
-        pytest.param('[]\na = "1"   # x\n', None, "invalid namespace", id="empty namespace"),
-        pytest.param(
-            '[system]\na = "1" tail   # x\n',
-            None,
-            "unexpected text",
-            id="trailing garbage",
-        ),
-        pytest.param("# nothing\n", None, "profile is empty", id="empty profile"),
-        pytest.param(
-            '[system]\na = "1"   # first\na = "2"   # second\n',
-            None,
-            "duplicate system/a",
-            id="duplicate key",
-        ),
-        pytest.param('[system]\n = "1"   # x\n', None, "expected key", id="empty key"),
-        pytest.param(
-            '[[system]]\na = "1"   # x\n', None, "invalid namespace", id="invalid namespace"
-        ),
-        pytest.param('[applink]\na = "1"   # x\n', None, "unknown section", id="unknown section"),
-        pytest.param(
-            '[system]\na; reboot = "1"   # x\n',
-            None,
-            "expected key",
-            id="invalid key",
-        ),
+        ('[system]\na = "1"   # why: because\n', [Entry("system", "a", "1", "because")]),
+        ('[secure]\na = ""   # nothing\n', [Entry("secure", "a", "", "nothing")]),
     ],
+    ids=["sections and comments", "why prefix is stripped", "empty value allowed"],
 )
-def test_parse(text: str, want: list[Entry] | None, want_error: str | None) -> None:
-    if want_error is not None:
-        with pytest.raises(ProfileError) as caught:
-            parse(text)
-        assert want_error in str(caught.value)
-        return
+def test_parse(text: str, want: list[Entry]) -> None:
     assert want is not None
     assert parse(text) == want
 
 
-# The namespace alone must decide the store. Routing a typo to DeviceConfig
-# would write a row nothing reads.
 @pytest.mark.parametrize(
-    ("namespace", "known"),
+    ("text", "error"),
     [
-        ("system", True),
-        ("secure", True),
-        ("global", True),
-        ("telephony", True),
-        ("applink", False),
-        ("unknown", False),
-        ("permissions", True),
-        ("appops", True),
-        ("role", True),
-        ("deviceidle", True),
-        ("standby", True),
-        ("locale", True),
-        ("applinks", True),
-        ("applinks_domain", True),
-        ("applinks_selection", True),
+        ('[system]\na = "1"\n', "no trailing # reason"),
+        ("[system]\na = 1   # x\n", "must be quoted"),
+        ('a = "1"   # x\n', "before any [namespace]"),
+        ('[]\na = "1"   # x\n', "invalid namespace"),
+        ('[system]\na = "1" tail   # x\n', "unexpected text"),
+        ("# nothing\n", "profile is empty"),
+        ('[system]\na = "1"   # first\na = "2"   # second\n', "duplicate system/a"),
+        ('[system]\n = "1"   # x\n', "expected key"),
+        ('[[system]]\na = "1"   # x\n', "invalid namespace"),
+        ('[applink]\na = "1"   # x\n', "unknown section"),
+        ('[system]\na; reboot = "1"   # x\n', "expected key"),
+        ('[foo:bar]\na = "1"   # x\n', "invalid namespace"),
     ],
 )
-def test_section_store(namespace: str, known: bool) -> None:
-    assert (section_store(namespace) is not None) is known
+def test_parse_rejects_invalid_profiles(text: str, error: str) -> None:
+    with pytest.raises(ProfileError) as caught:
+        parse(text)
+    assert error in str(caught.value)
 
 
-# Every app-scoped section must select its own store, not the DeviceConfig
-# fallback that would accept a key it cannot reach.
-@pytest.mark.parametrize(
-    ("namespace", "expected"),
-    [
-        ("system", SETTINGS),
-        ("secure", SETTINGS),
-        ("global", SETTINGS),
-        ("telephony", DEVICE_CONFIG),
-        ("permissions", PermissionsStore()),
-        ("appops", AppOpsStore()),
-        ("role", RoleStore()),
-        ("deviceidle", DeviceIdleStore()),
-        ("standby", StandbyStore()),
-        ("locale", LocaleStore()),
-        ("applinks", AppLinksStore()),
-        ("applinks_domain", AppLinksDomainStore()),
-        ("applinks_selection", AppLinksSelectionStore()),
-    ],
-)
+STORES: dict[str, Store] = {
+    "system": SETTINGS,
+    "secure": SETTINGS,
+    "global": SETTINGS,
+    "telephony": DEVICE_CONFIG,
+    "permissions": PermissionsStore(),
+    "appops": AppOpsStore(),
+    "role": RoleStore(),
+    "deviceidle": DeviceIdleStore(),
+    "standby": StandbyStore(),
+    "locale": LocaleStore(),
+    "applinks": AppLinksStore(),
+    "applinks_domain": AppLinksDomainStore(),
+    "applinks_selection": AppLinksSelectionStore(),
+}
+
+
+# Routing a typo to DeviceConfig would write a row nothing reads.
+@pytest.mark.parametrize("namespace", [*STORES, "applink", "unknown"])
+def test_section_store(namespace: str) -> None:
+    assert (section_store(namespace) is not None) is (namespace in STORES)
+
+
+@pytest.mark.parametrize(("namespace", "expected"), STORES.items())
 def test_store_identity(namespace: str, expected: Store) -> None:
     store = section_store(namespace)
     assert store is not None
@@ -241,168 +171,67 @@ def test_store_identity(namespace: str, expected: Store) -> None:
 
 
 def test_section_names_are_sorted() -> None:
-    assert section_names() == [
-        "applinks",
-        "applinks_domain",
-        "applinks_selection",
-        "appops",
-        "deviceidle",
-        "global",
-        "locale",
-        "permissions",
-        "role",
-        "secure",
-        "standby",
-        "system",
-        "telephony",
-    ]
+    assert section_names() == sorted(STORES)
 
 
-# The key grammar must carry the separators the app-scoped stores split on.
 @pytest.mark.parametrize(
-    ("text", "want", "want_error"),
+    ("section", "name", "value", "reason"),
     [
-        pytest.param(
-            '[permissions]\ncom.example.app:android.permission.CAMERA = "granted"   # camera\n',
-            "com.example.app:android.permission.CAMERA",
-            None,
-            id="package and permission",
-        ),
-        pytest.param(
-            '[appops]\ncom.example.app:RECORD_AUDIO = "ignore"   # no mic\n',
-            "com.example.app:RECORD_AUDIO",
-            None,
-            id="package and app op",
-        ),
-        pytest.param(
-            '[role]\nandroid.app.role.SMS = "com.example.sms"   # default sms\n',
-            "android.app.role.SMS",
-            None,
-            id="role with dots and underscore",
-        ),
-        pytest.param(
-            '[standby]\ncom.example-app = "rare"   # parked\n',
-            "com.example-app",
-            None,
-            id="package with hyphen",
-        ),
-        pytest.param(
-            '[applinks_domain]\ncom.example.app:foo-bar.example = "approved"   # links\n',
-            "com.example.app:foo-bar.example",
-            None,
-            id="domain with hyphen",
-        ),
-        pytest.param(
-            '[applinks_selection]\ncom.example.app:*.discord.com = "enabled"   # links\n',
-            "com.example.app:*.discord.com",
-            None,
-            id="wildcard domain",
-        ),
-        pytest.param(
-            '[foo:bar]\na = "1"   # x\n',
-            None,
-            "invalid namespace",
-            id="colon in namespace is still invalid",
-        ),
+        ("permissions", CAMERA, "granted", "camera"),
+        ("appops", f"{APP}:RECORD_AUDIO", "ignore", "no mic"),
+        ("role", SMS, "com.example.sms", "default sms"),
+        ("standby", "com.example-app", "rare", "parked"),
+        ("applinks_domain", DOMAIN, "approved", "links"),
+        ("applinks_selection", WILDCARD, "enabled", "links"),
     ],
 )
-def test_parse_app_keys(text: str, want: str | None, want_error: str | None) -> None:
-    if want_error is not None:
-        with pytest.raises(ProfileError) as caught:
-            parse(text)
-        assert want_error in str(caught.value)
-        return
-    profile = parse(text)
+def test_parse_app_keys(section: str, name: str, value: str, reason: str) -> None:
+    profile = parse(f'[{section}]\n{name} = "{value}"   # {reason}\n')
     assert len(profile) == 1
-    assert profile[0].key == want
-
-
-# A readback is evidence only when the state says where the value came from.
-@pytest.mark.parametrize(
-    ("entry", "value", "state", "want"),
-    [
-        (Entry("standby", "", "rare"), "rare", State.EXPLICIT, True),
-        (Entry("standby", "", "rare"), "never", State.EXPLICIT, False),
-        (Entry("appops", "", "allow"), "", State.UNSET, False),
-        (Entry("standby", "", "exempted"), "exempted", State.IMPLICIT, True),
-        (Entry("standby", "", "never"), "exempted", State.IMPLICIT, False),
-        (Entry("appops", "", "default"), "allow", State.IMPLICIT, True),
-        (Entry("appops", "", "default"), "default", State.EXPLICIT, True),
-        (Entry("applinks_domain", "", "1"), "verified", State.EXPLICIT, True),
-        (Entry("applinks_domain", "", "verified"), "1", State.EXPLICIT, True),
-        (Entry("applinks_domain", "", "approved"), "denied", State.EXPLICIT, False),
-    ],
-    ids=[
-        "explicit match",
-        "explicit mismatch",
-        "unset never matches",
-        "derived value that matches",
-        "derived value that differs",
-        "app op reset to default",
-        "app op default held explicitly",
-        "domain code and token",
-        "domain token and code",
-        "domain mismatch",
-    ],
-)
-def test_satisfied(entry: Entry, value: str, state: State, want: bool) -> None:
-    assert satisfied(entry, value, state) is want
+    assert profile[0].key == name
 
 
 @pytest.mark.parametrize(
-    ("entry", "value", "state", "want"),
+    ("section", "target", "got", "state", "want"),
     [
-        (Entry("secure", "a"), "", State.UNSET, True),
-        (Entry("deviceidle", "com.example.app"), "ignore", State.EXPLICIT, True),
-        (Entry("deviceidle", "com.example.app"), "allow", State.IMPLICIT, True),
-        (Entry("role", "android.app.role.SMS"), "", State.EXPLICIT, True),
-        (Entry("locale", "com.example.app"), "", State.EXPLICIT, True),
-        (
-            Entry("permissions", "com.example.app:android.permission.CAMERA"),
-            "revoked",
-            State.EXPLICIT,
-            True,
-        ),
-        (
-            Entry("permissions", "com.example.app:android.permission.CAMERA"),
-            "granted",
-            State.EXPLICIT,
-            False,
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:foo.example"),
-            "none",
-            State.EXPLICIT,
-            True,
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:foo.example"),
-            "approved",
-            State.EXPLICIT,
-            False,
-        ),
-    ],
-    ids=[
-        "settings delete leaves the key unset",
-        "deviceidle lets go of a user row",
-        "deviceidle keeps a system-excidle row",
-        "role clears to empty",
-        "locale clears to empty",
-        "permission revoke reads revoked",
-        "permission still granted",
-        "domain back to none",
-        "domain still approved",
+        ("standby", "rare", "rare", State.EXPLICIT, True),
+        ("standby", "rare", "never", State.EXPLICIT, False),
+        ("appops", "allow", "", State.UNSET, False),
+        ("standby", "exempted", "exempted", State.IMPLICIT, True),
+        ("standby", "never", "exempted", State.IMPLICIT, False),
+        ("appops", "default", "allow", State.IMPLICIT, True),
+        ("appops", "default", "default", State.EXPLICIT, True),
+        ("applinks_domain", "1", "verified", State.EXPLICIT, True),
+        ("applinks_domain", "verified", "1", State.EXPLICIT, True),
+        ("applinks_domain", "approved", "denied", State.EXPLICIT, False),
     ],
 )
-def test_reset_ok(entry: Entry, value: str, state: State, want: bool) -> None:
-    assert reset_ok(entry, value, state) is want
+def test_satisfied(section: str, target: str, got: str, state: State, want: bool) -> None:
+    assert satisfied(Entry(section, "", target), got, state) is want
+
+
+@pytest.mark.parametrize(
+    ("section", "name", "value", "state", "want"),
+    [
+        ("secure", "a", "", State.UNSET, True),
+        ("telephony", "a", "", State.UNSET, True),
+        ("telephony", "a", "", State.EXPLICIT, False),
+        ("deviceidle", APP, "ignore", State.EXPLICIT, True),
+        ("deviceidle", APP, "allow", State.IMPLICIT, True),
+        ("role", SMS, "", State.EXPLICIT, True),
+        ("locale", APP, "", State.EXPLICIT, True),
+        ("permissions", CAMERA, "revoked", State.EXPLICIT, True),
+        ("permissions", CAMERA, "granted", State.EXPLICIT, False),
+        ("applinks_domain", f"{APP}:foo.example", "none", State.EXPLICIT, True),
+        ("applinks_domain", f"{APP}:foo.example", "approved", State.EXPLICIT, False),
+    ],
+)
+def test_reset_ok(section: str, name: str, value: str, state: State, want: bool) -> None:
+    assert reset_ok(Entry(section, name), value, state) is want
 
 
 def test_shipped_profile_parses() -> None:
-    # One declaration with two sources: settings in profile.conf, app-scoped
-    # state in each policy/data/*/app.py. `load_policy` is the production entry
-    # point, so it is what the shipped files must satisfy; it raises on a
-    # duplicate key or an unknown section instead of returning a merged list.
+    # Exercise the production merge of profile.conf with every policy/data/*/app.py.
     declaration = load_policy()
     assert len(declaration) >= 30, f"profiles have only {len(declaration)} entries"
 
@@ -423,9 +252,7 @@ def test_shipped_profile_parses() -> None:
 
 
 def test_shipped_profile_keeps_platform_traps_out() -> None:
-    # Verified on the work phone: these keys do not exist, belong to the other
-    # store, or are owned by another app. Comments may mention them, entries may
-    # not.
+    # Comments may mention these keys, but the firmware or another app owns them.
     profile = parse((REPO / "policy" / "profile.conf").read_text(encoding="utf-8"))
     forbidden = {
         "night_display": "Samsung uses blue_light_filter*",
@@ -440,45 +267,145 @@ def test_shipped_profile_keeps_platform_traps_out() -> None:
     assert section_store("applink") is None
 
 
-# The exact shell commands matter: `settings put` and `cmd device_config put`
-# are the only difference between the stores.
 @pytest.mark.parametrize(
     ("store", "parts", "want"),
     [
-        ("settings", ("put", "system", "a", "1"), "settings put system a 1"),
-        ("settings", ("get", "secure", "b"), "settings get secure b"),
-        ("settings", ("put", "secure", "b", ""), "settings put secure b ''"),
+        (SETTINGS, ("put", "system", "a", "1"), "settings put system a 1"),
+        (SETTINGS, ("get", "secure", "b"), "settings get secure b"),
+        (SETTINGS, ("put", "secure", "b", ""), "settings put secure b ''"),
+        (SETTINGS, ("put", "secure", "b", "two words"), "settings put secure b 'two words'"),
+        (DEVICE_CONFIG, ("put", "telephony", "c", "2"), "cmd device_config put telephony c 2"),
+        (DEVICE_CONFIG, ("get", "telephony", "d"), "cmd device_config get telephony d"),
         (
-            "settings",
-            ("put", "secure", "b", "two words"),
-            "settings put secure b 'two words'",
-        ),
-        (
-            "device_config",
-            ("put", "telephony", "c", "2"),
-            "cmd device_config put telephony c 2",
-        ),
-        (
-            "device_config",
-            ("get", "telephony", "d"),
-            "cmd device_config get telephony d",
-        ),
-        (
-            "device_config",
+            DEVICE_CONFIG,
             ("get", "telephony", "a;reboot"),
             "cmd device_config get telephony 'a;reboot'",
         ),
-        ("settings", ("delete", "secure", "b"), "settings delete secure b"),
-        (
-            "device_config",
-            ("delete", "telephony", "c"),
-            "cmd device_config delete telephony c",
-        ),
+        (SETTINGS, ("delete", "secure", "b"), "settings delete secure b"),
+        (DEVICE_CONFIG, ("delete", "telephony", "c"), "cmd device_config delete telephony c"),
     ],
 )
-def test_store_commands(store: str, parts: tuple[str, ...], want: str) -> None:
-    target = SETTINGS if store == "settings" else DEVICE_CONFIG
-    assert target.command(*parts) == want
+def test_store_commands(store: KV, parts: tuple[str, ...], want: str) -> None:
+    assert store.command(*parts) == want
+
+
+SET_LOCALES = "cmd locale set-app-locales com.example.app --locales"
+SET_ALLOWED = "pm set-app-links-allowed --user 0 --package com.example.app"
+SET_DOMAIN = "pm set-app-links --package com.example.app"
+SET_SELECTION = "pm set-app-links-user-selection --user 0 --package com.example.app"
+
+
+@pytest.mark.parametrize(
+    ("store", "name", "value", "command"),
+    [
+        (PermissionsStore, CAMERA, "granted", "pm grant com.example.app android.permission.CAMERA"),
+        (
+            PermissionsStore,
+            CAMERA,
+            "revoked",
+            "pm revoke com.example.app android.permission.CAMERA",
+        ),
+        (AppOpsStore, f"{APP}:CAMERA", "allow", "cmd appops set com.example.app CAMERA allow"),
+        (AppOpsStore, f"{APP}:RECORD_AUDIO", "ignore", f"cmd appops set {APP} RECORD_AUDIO ignore"),
+        (RoleStore, SMS, "com.example.sms", f"cmd role add-role-holder {SMS} com.example.sms"),
+        (RoleStore, SMS, "", "cmd role clear-role-holders android.app.role.SMS"),
+        (DeviceIdleStore, APP, "allow", "cmd deviceidle whitelist +com.example.app"),
+        (DeviceIdleStore, APP, "ignore", "cmd deviceidle whitelist -com.example.app"),
+        (StandbyStore, APP, "active", "am set-standby-bucket com.example.app active"),
+        (StandbyStore, APP, "never", "am set-standby-bucket com.example.app never"),
+        (LocaleStore, APP, "en-US,sl-SI", f"{SET_LOCALES} en-US,sl-SI"),
+        (LocaleStore, APP, "", f"{SET_LOCALES} ''"),
+        (AppLinksStore, APP, "allowed", f"{SET_ALLOWED} true"),
+        (AppLinksStore, APP, "disallowed", f"{SET_ALLOWED} false"),
+        (AppLinksDomainStore, DOMAIN, "none", f"{SET_DOMAIN} 0 foo-bar.example"),
+        (AppLinksDomainStore, DOMAIN, "verified", f"{SET_DOMAIN} 1 foo-bar.example"),
+        (AppLinksDomainStore, DOMAIN, "1", f"{SET_DOMAIN} 1 foo-bar.example"),
+        (AppLinksDomainStore, DOMAIN, "approved", f"{SET_DOMAIN} 2 foo-bar.example"),
+        (AppLinksDomainStore, DOMAIN, "denied", f"{SET_DOMAIN} 3 foo-bar.example"),
+        (AppLinksDomainStore, WILDCARD, "approved", f"{SET_DOMAIN} 2 '*.discord.com'"),
+        (AppLinksSelectionStore, DOMAIN, "enabled", f"{SET_SELECTION} true foo-bar.example"),
+        (AppLinksSelectionStore, DOMAIN, "disabled", f"{SET_SELECTION} false foo-bar.example"),
+        (AppLinksSelectionStore, WILDCARD, "enabled", f"{SET_SELECTION} true '*.discord.com'"),
+    ],
+)
+def test_write_command(store, name: str, value: str, command: str) -> None:
+    assert store().write_command(Entry(store.section, name, value)) == command
+
+
+@pytest.mark.parametrize(
+    ("store", "name", "value", "error"),
+    [
+        (PermissionsStore, CAMERA, "on", "granted or revoked"),
+        (PermissionsStore, APP, "granted", "<package>:<name>"),
+        (PermissionsStore, f"{APP}:bad perm", "granted", "invalid permission"),
+        (
+            PermissionsStore,
+            "bad package:android.permission.CAMERA",
+            "granted",
+            "not a package name",
+        ),
+        (AppOpsStore, f"{APP}:CAMERA", "ALLOW", "invalid app ops mode"),
+        (AppOpsStore, f"{APP}:camera", "allow", "invalid app op"),
+        (RoleStore, SMS, "com.example.sms,com.example.backup", "more than one package"),
+        (RoleStore, "SMS", "com.example.sms", "invalid role"),
+        (RoleStore, SMS, "com.example.sms;reboot", "not a package name"),
+        (DeviceIdleStore, APP, "deny", "allow or ignore"),
+        (DeviceIdleStore, "com.example/app", "allow", "not a package name"),
+        (StandbyStore, APP, "exempted", "doze-whitelisted"),
+        (StandbyStore, APP, "sleeping", "invalid standby bucket"),
+        (LocaleStore, APP, "en_US", "invalid locale"),
+        (LocaleStore, "bad package", "en-US", "not a package name"),
+        (AppLinksStore, APP, "deny", "allowed or disallowed"),
+        (
+            AppLinksDomainStore,
+            DOMAIN,
+            "system_configured",
+            "use none (0), verified (1), approved (2) or denied (3)",
+        ),
+        (AppLinksDomainStore, f"{APP}:Foo.example", "approved", "invalid domain"),
+        (AppLinksSelectionStore, DOMAIN, "allowed", "enabled or disabled"),
+        (AppLinksSelectionStore, f"{APP}:Foo.example", "enabled", "invalid domain"),
+    ],
+)
+def test_write_command_rejects_invalid_entries(store, name: str, value: str, error: str) -> None:
+    with pytest.raises(ProfileError) as caught:
+        store().write_command(Entry(store.section, name, value))
+    assert error in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("store", "name", "command"),
+    [
+        (PermissionsStore, CAMERA, "pm revoke com.example.app android.permission.CAMERA"),
+        (AppOpsStore, f"{APP}:CAMERA", "cmd appops set com.example.app CAMERA default"),
+        (RoleStore, SMS, "cmd role clear-role-holders android.app.role.SMS"),
+        (DeviceIdleStore, APP, "cmd deviceidle whitelist -com.example.app"),
+        (LocaleStore, APP, f"{SET_LOCALES} ''"),
+        (AppLinksDomainStore, DOMAIN, f"{SET_DOMAIN} 0 foo-bar.example"),
+        (AppLinksDomainStore, WILDCARD, f"{SET_DOMAIN} 0 '*.discord.com'"),
+    ],
+)
+def test_reset_command(store, name: str, command: str) -> None:
+    assert store().reset_command(name) == command
+
+
+@pytest.mark.parametrize(
+    ("store", "name", "error"),
+    [
+        (StandbyStore, APP, "a standby bucket cannot be unset"),
+        (AppLinksStore, APP, "link handling has no unset state"),
+        (AppLinksSelectionStore, DOMAIN, "no unset state"),
+    ],
+)
+def test_reset_refuses(store, name: str, error: str) -> None:
+    device = FakeDevice()
+    ok, message = store().reset(device, Entry(store.section, name))
+    assert ok is False
+    if store is AppLinksSelectionStore:
+        assert error in message
+    else:
+        assert message == error
+    assert device.shells == []
 
 
 @pytest.mark.parametrize(
@@ -581,58 +508,6 @@ def test_parse_permission(permission: str, want: str, state: State) -> None:
     assert _parse_permission(DUMPSYS_PACKAGE, permission) == (want, state)
 
 
-@pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
-    [
-        (
-            Entry("permissions", "com.example.app:android.permission.CAMERA", "granted"),
-            "pm grant com.example.app android.permission.CAMERA",
-            None,
-        ),
-        (
-            Entry("permissions", "com.example.app:android.permission.CAMERA", "revoked"),
-            "pm revoke com.example.app android.permission.CAMERA",
-            None,
-        ),
-        (
-            Entry("permissions", "com.example.app:android.permission.CAMERA", "on"),
-            None,
-            "granted or revoked",
-        ),
-        (
-            Entry("permissions", "com.example.app", "granted"),
-            None,
-            "<package>:<name>",
-        ),
-        (
-            Entry("permissions", "com.example.app:bad perm", "granted"),
-            None,
-            "invalid permission",
-        ),
-        (
-            Entry("permissions", "bad package:android.permission.CAMERA", "granted"),
-            None,
-            "not a package name",
-        ),
-    ],
-    ids=[
-        "grant",
-        "revoke",
-        "unknown value",
-        "missing separator",
-        "invalid permission",
-        "invalid package",
-    ],
-)
-def test_permissions_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: PermissionsStore().write_command(entry), want, want_error)
-
-
-def test_permissions_reset_command() -> None:
-    got = PermissionsStore().reset_command("com.example.app:android.permission.CAMERA")
-    assert got == "pm revoke com.example.app android.permission.CAMERA"
-
-
 APP_OPS_OUTPUT = """CAMERA: allow; time=+1h32m12s ago
 Uid mode: RECORD_AUDIO: ignore; time=+3d2h ago
 Default mode: deny
@@ -658,102 +533,17 @@ def test_parse_app_op_unknown_operation() -> None:
 
 
 @pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
-    [
-        (
-            Entry("appops", "com.example.app:CAMERA", "allow"),
-            "cmd appops set com.example.app CAMERA allow",
-            None,
-        ),
-        (
-            Entry("appops", "com.example.app:RECORD_AUDIO", "ignore"),
-            "cmd appops set com.example.app RECORD_AUDIO ignore",
-            None,
-        ),
-        (
-            Entry("appops", "com.example.app:CAMERA", "ALLOW"),
-            None,
-            "invalid app ops mode",
-        ),
-        (
-            Entry("appops", "com.example.app:camera", "allow"),
-            None,
-            "invalid app op",
-        ),
-    ],
-    ids=["allow", "any lowercase word", "uppercase mode", "lowercase op"],
-)
-def test_appops_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: AppOpsStore().write_command(entry), want, want_error)
-
-
-def test_appops_reset_command() -> None:
-    got = AppOpsStore().reset_command("com.example.app:CAMERA")
-    assert got == "cmd appops set com.example.app CAMERA default"
-
-
-@pytest.mark.parametrize(
     ("out", "want"),
     [
         ("com.example.sms\n", "com.example.sms"),
-        (
-            "com.example.sms;com.example.backup\n",
-            "com.example.sms,com.example.backup",
-        ),
+        ("com.example.sms;com.example.backup\n", "com.example.sms,com.example.backup"),
         ("\n", ""),
         ("", ""),
     ],
-    ids=[
-        "single holder",
-        "holders joined with a semicolon",
-        "unheld prints an empty line",
-        "empty output",
-    ],
+    ids=["single holder", "semicolon separated", "unheld prints an empty line", "empty output"],
 )
 def test_parse_role(out: str, want: str) -> None:
     assert _parse_role(out) == want
-
-
-@pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
-    [
-        (
-            Entry("role", "android.app.role.SMS", "com.example.sms"),
-            "cmd role add-role-holder android.app.role.SMS com.example.sms",
-            None,
-        ),
-        (
-            Entry("role", "android.app.role.SMS", ""),
-            "cmd role clear-role-holders android.app.role.SMS",
-            None,
-        ),
-        (
-            Entry("role", "android.app.role.SMS", "com.example.sms,com.example.backup"),
-            None,
-            "more than one package",
-        ),
-        (Entry("role", "SMS", "com.example.sms"), None, "invalid role"),
-        (
-            Entry("role", "android.app.role.SMS", "com.example.sms;reboot"),
-            None,
-            "not a package name",
-        ),
-    ],
-    ids=[
-        "one holder",
-        "empty clears",
-        "two packages are rejected",
-        "invalid role",
-        "invalid package",
-    ],
-)
-def test_role_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: RoleStore().write_command(entry), want, want_error)
-
-
-def test_role_reset_command() -> None:
-    got = RoleStore().reset_command("android.app.role.SMS")
-    assert got == "cmd role clear-role-holders android.app.role.SMS"
 
 
 DEVICE_IDLE_OUTPUT = """system-excidle,com.example.app,10123
@@ -782,41 +572,6 @@ def test_parse_device_idle(package: str, want: str, state: State) -> None:
 
 
 @pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
-    [
-        (
-            Entry("deviceidle", "com.example.app", "allow"),
-            "cmd deviceidle whitelist +com.example.app",
-            None,
-        ),
-        (
-            Entry("deviceidle", "com.example.app", "ignore"),
-            "cmd deviceidle whitelist -com.example.app",
-            None,
-        ),
-        (
-            Entry("deviceidle", "com.example.app", "deny"),
-            None,
-            "allow or ignore",
-        ),
-        (
-            Entry("deviceidle", "com.example/app", "allow"),
-            None,
-            "not a package name",
-        ),
-    ],
-    ids=["allow", "ignore", "unknown value", "invalid package"],
-)
-def test_deviceidle_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: DeviceIdleStore().write_command(entry), want, want_error)
-
-
-def test_deviceidle_reset_command() -> None:
-    got = DeviceIdleStore().reset_command("com.example.app")
-    assert got == "cmd deviceidle whitelist -com.example.app"
-
-
-@pytest.mark.parametrize(
     ("out", "want", "state"),
     [
         ("5", "exempted", State.IMPLICIT),
@@ -826,15 +581,6 @@ def test_deviceidle_reset_command() -> None:
         ("40", "rare", State.EXPLICIT),
         ("45", "restricted", State.EXPLICIT),
         ("50", "never", State.EXPLICIT),
-    ],
-    ids=[
-        "exempted is the doze floor",
-        "active",
-        "working set",
-        "frequent",
-        "rare",
-        "restricted",
-        "never",
     ],
 )
 def test_parse_standby(out: str, want: str, state: State) -> None:
@@ -847,171 +593,39 @@ def test_parse_standby_unknown_number() -> None:
 
 
 @pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
+    ("out", "want"),
     [
-        (
-            Entry("standby", "com.example.app", "active"),
-            "am set-standby-bucket com.example.app active",
-            None,
-        ),
-        (
-            Entry("standby", "com.example.app", "never"),
-            "am set-standby-bucket com.example.app never",
-            None,
-        ),
-        (
-            Entry("standby", "com.example.app", "exempted"),
-            None,
-            "doze-whitelisted",
-        ),
-        (
-            Entry("standby", "com.example.app", "sleeping"),
-            None,
-            "invalid standby bucket",
-        ),
+        ("Locales for com.example.app for user 0 are [en-US]", "en-US"),
+        ("Locales for com.example.app for user 0 are [en-US,sl-SI]", "en-US,sl-SI"),
+        ("Locales for com.example.app for user 0 are []", ""),
     ],
-    ids=["active", "never is writable", "exempted is derived", "unknown bucket"],
+    ids=["one locale", "locale list", "system default"],
 )
-def test_standby_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: StandbyStore().write_command(entry), want, want_error)
-
-
-def test_standby_reset_refuses() -> None:
-    device = FakeDevice()
-    ok, message = StandbyStore().reset(device, Entry("standby", "com.example.app"))
-    assert ok is False
-    assert message == "a standby bucket cannot be unset"
-    assert device.shells == []
-
-
-@pytest.mark.parametrize(
-    ("out", "want", "want_error"),
-    [
-        (
-            "Locales for com.example.app for user 0 are [en-US]",
-            "en-US",
-            None,
-        ),
-        (
-            "Locales for com.example.app for user 0 are [en-US,sl-SI]",
-            "en-US,sl-SI",
-            None,
-        ),
-        ("Locales for com.example.app for user 0 are []", "", None),
-        (
-            "Unknown package com.example.notinstalled for userId 0",
-            None,
-            "Unknown package com.example.notinstalled",
-        ),
-    ],
-    ids=["one locale", "locale list", "system default", "unknown package"],
-)
-def test_parse_locales(out: str, want: str | None, want_error: str | None) -> None:
-    if want_error is not None:
-        with pytest.raises(ProfileError) as caught:
-            _parse_locales(out)
-        assert want_error in str(caught.value)
-        return
+def test_parse_locales(out: str, want: str) -> None:
     assert _parse_locales(out) == want
 
 
-@pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
-    [
-        (
-            Entry("locale", "com.example.app", "en-US,sl-SI"),
-            "cmd locale set-app-locales com.example.app --locales en-US,sl-SI",
-            None,
-        ),
-        (
-            Entry("locale", "com.example.app", ""),
-            "cmd locale set-app-locales com.example.app --locales ''",
-            None,
-        ),
-        (
-            Entry("locale", "com.example.app", "en_US"),
-            None,
-            "invalid locale",
-        ),
-        (
-            Entry("locale", "bad package", "en-US"),
-            None,
-            "not a package name",
-        ),
-    ],
-    ids=[
-        "locale list",
-        "empty clears",
-        "underscore is not a locale separator",
-        "invalid package",
-    ],
-)
-def test_locale_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: LocaleStore().write_command(entry), want, want_error)
+def test_parse_locales_unknown_package() -> None:
+    with pytest.raises(ProfileError) as caught:
+        _parse_locales("Unknown package com.example.notinstalled for userId 0")
+    assert "Unknown package com.example.notinstalled" in str(caught.value)
 
 
-def test_locale_reset_command() -> None:
-    got = LocaleStore().reset_command("com.example.app")
-    assert got == "cmd locale set-app-locales com.example.app --locales ''"
+LINK_HANDLING = "com.example.app:\n  User 0:\n    Verification link handling allowed:"
 
 
 @pytest.mark.parametrize(
     ("out", "want", "state"),
     [
-        (
-            ("com.example.app:\n  User 0:\n    Verification link handling allowed: true\n"),
-            "allowed",
-            State.EXPLICIT,
-        ),
-        (
-            ("com.example.app:\n  User 0:\n    Verification link handling allowed: false\n"),
-            "disallowed",
-            State.EXPLICIT,
-        ),
-        (
-            "com.morphe.android.youtube:\n  User 0:\n    Selection state:\n",
-            "",
-            State.UNSET,
-        ),
+        (f"{LINK_HANDLING} true\n", "allowed", State.EXPLICIT),
+        (f"{LINK_HANDLING} false\n", "disallowed", State.EXPLICIT),
+        ("com.morphe.android.youtube:\n  User 0:\n    Selection state:\n", "", State.UNSET),
         ("", "", State.UNSET),
     ],
     ids=["allowed", "disallowed", "declares no web links", "empty output"],
 )
 def test_parse_app_links(out: str, want: str, state: State) -> None:
     assert _parse_app_links(out) == (want, state)
-
-
-@pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
-    [
-        (
-            Entry("applinks", "com.example.app", "allowed"),
-            "pm set-app-links-allowed --user 0 --package com.example.app true",
-            None,
-        ),
-        (
-            Entry("applinks", "com.example.app", "disallowed"),
-            "pm set-app-links-allowed --user 0 --package com.example.app false",
-            None,
-        ),
-        (
-            Entry("applinks", "com.example.app", "deny"),
-            None,
-            "allowed or disallowed",
-        ),
-    ],
-    ids=["allowed", "disallowed", "unknown value"],
-)
-def test_applinks_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: AppLinksStore().write_command(entry), want, want_error)
-
-
-def test_applinks_reset_refuses() -> None:
-    device = FakeDevice()
-    ok, message = AppLinksStore().reset(device, Entry("applinks", "com.example.app"))
-    assert ok is False
-    assert message == "link handling has no unset state"
-    assert device.shells == []
 
 
 DOMAIN_OUTPUT = """com.example.app:
@@ -1040,18 +654,8 @@ DOMAIN_OUTPUT = """com.example.app:
         ("configured.example", "system_configured", State.IMPLICIT),
         ("old.example", "migrated", State.IMPLICIT),
         ("failure.example", "legacy_failure", State.IMPLICIT),
-        ("coded.example", "1024", State.IMPLICIT),
+        ("coded.example", "1024", State.IMPLICIT),  # Codes from 1024 up are derived.
         ("absent.example", "", State.UNSET),
-    ],
-    ids=[
-        "approved",
-        "denied",
-        "none is writable",
-        "system_configured is derived",
-        "migrated is derived",
-        "legacy_failure is derived",
-        "codes from 1024 up are derived",
-        "undeclared domain is unset",
     ],
 )
 def test_parse_domain_state(domain: str, want: str, state: State) -> None:
@@ -1084,86 +688,6 @@ def test_parse_domain_state_tokens(token: str, state: State) -> None:
     assert _parse_domain_state(out, "foo-bar.example") == (token, state)
 
 
-@pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
-    [
-        (
-            Entry("applinks_domain", "com.example.app:foo-bar.example", "none"),
-            "pm set-app-links --package com.example.app 0 foo-bar.example",
-            None,
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:foo-bar.example", "verified"),
-            "pm set-app-links --package com.example.app 1 foo-bar.example",
-            None,
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:foo-bar.example", "1"),
-            "pm set-app-links --package com.example.app 1 foo-bar.example",
-            None,
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:foo-bar.example", "approved"),
-            "pm set-app-links --package com.example.app 2 foo-bar.example",
-            None,
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:foo-bar.example", "denied"),
-            "pm set-app-links --package com.example.app 3 foo-bar.example",
-            None,
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:*.discord.com", "approved"),
-            "pm set-app-links --package com.example.app 2 '*.discord.com'",
-            None,
-        ),
-        (
-            Entry(
-                "applinks_domain",
-                "com.example.app:foo-bar.example",
-                "system_configured",
-            ),
-            None,
-            "use none (0), verified (1), approved (2) or denied (3)",
-        ),
-        (
-            Entry("applinks_domain", "com.example.app:Foo.example", "approved"),
-            None,
-            "invalid domain",
-        ),
-    ],
-    ids=[
-        "none",
-        "verified is writable",
-        "bare code is writable",
-        "approved",
-        "denied",
-        "wildcard domain",
-        "platform-decided token is not writable",
-        "invalid domain",
-    ],
-)
-def test_domain_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: AppLinksDomainStore().write_command(entry), want, want_error)
-
-
-@pytest.mark.parametrize(
-    ("key_value", "want"),
-    [
-        (
-            "com.example.app:foo-bar.example",
-            "pm set-app-links --package com.example.app 0 foo-bar.example",
-        ),
-        (
-            "com.example.app:*.discord.com",
-            "pm set-app-links --package com.example.app 0 '*.discord.com'",
-        ),
-    ],
-)
-def test_domain_reset_command(key_value: str, want: str) -> None:
-    assert AppLinksDomainStore().reset_command(key_value) == want
-
-
 SELECTION_OUTPUT = """com.example.app:
   User 0:
     Verification link handling allowed: true
@@ -1193,148 +717,54 @@ def test_parse_selection_state(domain: str, want: str, state: State) -> None:
 
 
 @pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
+    ("entry", "want"),
     [
-        (
-            Entry("applinks_selection", "com.example.app:foo-bar.example", "enabled"),
-            (
-                "pm set-app-links-user-selection --user 0 --package com.example.app"
-                " true foo-bar.example"
-            ),
-            None,
-        ),
-        (
-            Entry("applinks_selection", "com.example.app:foo-bar.example", "disabled"),
-            (
-                "pm set-app-links-user-selection --user 0 --package com.example.app"
-                " false foo-bar.example"
-            ),
-            None,
-        ),
-        (
-            Entry("applinks_selection", "com.example.app:*.discord.com", "enabled"),
-            (
-                "pm set-app-links-user-selection --user 0 --package com.example.app"
-                " true '*.discord.com'"
-            ),
-            None,
-        ),
-        (
-            Entry("applinks_selection", "com.example.app:foo-bar.example", "allowed"),
-            None,
-            "enabled or disabled",
-        ),
-        (
-            Entry("applinks_selection", "com.example.app:Foo.example", "enabled"),
-            None,
-            "invalid domain",
-        ),
+        (Entry("global", "window_animation_scale"), []),
+        (Entry("permissions", CAMERA), [APP]),
+        (Entry("appops", f"{APP}:CAMERA"), [APP]),
+        (Entry("role", SMS, "com.example.sms"), ["com.example.sms"]),
+        (Entry("role", SMS, ""), []),
+        (Entry("deviceidle", APP), [APP]),
+        (Entry("standby", APP), [APP]),
+        (Entry("locale", APP), [APP]),
+        (Entry("applinks", APP), [APP]),
+        (Entry("applinks_domain", DOMAIN), [APP]),
+        (Entry("applinks_selection", WILDCARD), [APP]),
     ],
-    ids=["enabled", "disabled", "wildcard domain", "unknown value", "invalid domain"],
+    ids=lambda arg: key(arg) if isinstance(arg, Entry) else None,
 )
-def test_selection_write_command(entry: Entry, want: str | None, want_error: str | None) -> None:
-    check_command(lambda: AppLinksSelectionStore().write_command(entry), want, want_error)
-
-
-def test_selection_reset_refuses() -> None:
-    device = FakeDevice()
-    ok, message = AppLinksSelectionStore().reset(
-        device, Entry("applinks_selection", "com.example.app:foo-bar.example")
-    )
-    assert ok is False
-    assert "no unset state" in message
-    assert device.shells == []
+def test_packages(entry: Entry, want: list[str]) -> None:
+    assert packages(entry) == want
 
 
 @pytest.mark.parametrize(
-    ("entry", "want", "want_error"),
+    ("entry", "error"),
     [
-        (Entry("global", "window_animation_scale"), [], None),
-        (
-            Entry("permissions", "com.example.app:android.permission.CAMERA"),
-            ["com.example.app"],
-            None,
-        ),
-        (Entry("appops", "com.example.app:CAMERA"), ["com.example.app"], None),
-        (
-            Entry("role", "android.app.role.SMS", "com.example.sms"),
-            ["com.example.sms"],
-            None,
-        ),
-        (Entry("role", "android.app.role.SMS", ""), [], None),
-        (Entry("deviceidle", "com.example.app"), ["com.example.app"], None),
-        (Entry("standby", "com.example.app"), ["com.example.app"], None),
-        (Entry("locale", "com.example.app"), ["com.example.app"], None),
-        (Entry("applinks", "com.example.app"), ["com.example.app"], None),
-        (
-            Entry("applinks_domain", "com.example.app:foo-bar.example"),
-            ["com.example.app"],
-            None,
-        ),
-        (
-            Entry("applinks_selection", "com.example.app:*.discord.com"),
-            ["com.example.app"],
-            None,
-        ),
-        (Entry("permissions", "com.example.app"), None, "<package>:<name>"),
-        (Entry("standby", "not a package"), None, "not a package name"),
-        (
-            Entry("role", "android.app.role.SMS", "a.b,c.d"),
-            None,
-            "more than one package",
-        ),
-    ],
-    ids=[
-        "settings names no package",
-        "permission",
-        "app op",
-        "role holder",
-        "empty role",
-        "deviceidle",
-        "standby",
-        "locale",
-        "applinks",
-        "applinks domain",
-        "applinks selection",
-        "malformed permission key",
-        "malformed standby key",
-        "multi-package role",
+        (Entry("permissions", APP), "<package>:<name>"),
+        (Entry("standby", "not a package"), "not a package name"),
+        (Entry("role", SMS, "a.b,c.d"), "more than one package"),
     ],
 )
-def test_packages(entry: Entry, want: list[str] | None, want_error: str | None) -> None:
-    if want_error is not None:
-        with pytest.raises(ProfileError) as caught:
-            packages(entry)
-        assert want_error in str(caught.value)
-        return
-    assert packages(entry) == want
+def test_packages_rejects_malformed_entries(entry: Entry, error: str) -> None:
+    with pytest.raises(ProfileError) as caught:
+        packages(entry)
+    assert error in str(caught.value)
 
 
 @pytest.mark.parametrize(
     ("prefix", "parts", "want"),
     [
-        (
-            ("cmd", "locale", "set-app-locales"),
-            ("com.example.app", "--locales", ""),
-            "cmd locale set-app-locales com.example.app --locales ''",
-        ),
-        (
-            ("pm", "grant"),
-            ("com.example.app", "two words"),
-            "pm grant com.example.app 'two words'",
-        ),
+        (("cmd", "locale", "set-app-locales"), (APP, "--locales", ""), f"{SET_LOCALES} ''"),
+        (("pm", "grant"), (APP, "two words"), "pm grant com.example.app 'two words'"),
         (
             ("pm", "set-app-links", "--package"),
-            ("com.example.app", "0", "foo-bar.example"),
-            "pm set-app-links --package com.example.app 0 foo-bar.example",
+            (APP, "0", "foo-bar.example"),
+            f"{SET_DOMAIN} 0 foo-bar.example",
         ),
         (
             ("pm", "set-app-links-user-selection", "--user", "0", "--package"),
-            ("com.example.app", "true", "*.discord.com"),
-            (
-                "pm set-app-links-user-selection --user 0 --package com.example.app"
-                " true '*.discord.com'"
-            ),
+            (APP, "true", "*.discord.com"),
+            f"{SET_SELECTION} true '*.discord.com'",
         ),
     ],
     ids=["empty value", "value with a space", "domain with a hyphen", "wildcard domain"],
@@ -1390,21 +820,14 @@ APP_LINKS_OUTPUT = """Domain verification status:
           example.com
 """
 
-# A device that answers both the one-command-per-entry reads and the bulk
-# reads, so `read_many` and the per-entry `read` can be held against the same
-# output. A key the `list` path must not answer (absent, or folded onto a
-# second line) still has its own `get` answer, as on a phone.
+# Compare bulk and individual reads against the same device output.
 BULK_ANSWERS: dict[str, str] = {
-    "settings list system": "clock=24\nempty=\nname=two=parts\n",
     "settings get system clock": "24\n",
     "settings get system empty": "\n",
     "settings get system name": "two=parts\n",
     "settings get system missing": "null\n",
-    "settings list secure": "nulled=null\n",
     "settings get secure nulled": "null\n",
-    "settings list global": "private_dns_mode=opportunistic\n",
     "settings get global private_dns_mode": "opportunistic\n",
-    "cmd device_config list telephony": "ramping_ringer_enabled=true\n",
     "cmd device_config get telephony ramping_ringer_enabled": "true\n",
     "cmd device_config get telephony missing": "null\n",
     "dumpsys package com.example.app": DUMPSYS_PACKAGE,
@@ -1429,65 +852,67 @@ def bulk_device() -> FakeDevice:
     return FakeDevice(dict(BULK_ANSWERS))
 
 
+def batch(*commands: str) -> str:
+    return " && echo __androidctl_bulk_mark__ && ".join(commands)
+
+
 @pytest.mark.parametrize(
     ("entries", "calls"),
     [
         pytest.param(
             [
                 Entry("system", "clock"),
+                Entry("secure", "nulled"),
                 Entry("system", "empty"),
                 Entry("system", "name"),
                 Entry("system", "missing"),
-                Entry("secure", "nulled"),
                 Entry("global", "private_dns_mode"),
             ],
             [
-                "settings list system",
-                "settings list secure",
-                "settings list global",
-                "settings get system missing",
+                batch(
+                    "settings get system clock",
+                    "settings get system empty",
+                    "settings get system name",
+                    "settings get system missing",
+                ),
+                "settings get secure nulled",
+                "settings get global private_dns_mode",
             ],
-            id="settings namespaces: one list each, gets only for absent keys",
+            id="interleaved settings: one get batch per namespace",
         ),
         pytest.param(
+            [Entry("telephony", "ramping_ringer_enabled"), Entry("telephony", "missing")],
             [
-                Entry("telephony", "ramping_ringer_enabled"),
-                Entry("telephony", "missing"),
-            ],
-            [
-                "cmd device_config list telephony",
-                "cmd device_config get telephony missing",
+                batch(
+                    "cmd device_config get telephony ramping_ringer_enabled",
+                    "cmd device_config get telephony missing",
+                )
             ],
             id="device config",
         ),
         pytest.param(
             [
-                Entry("permissions", "com.example.app:android.permission.CAMERA", "revoked"),
-                Entry("permissions", "com.example.app:android.permission.RECORD_AUDIO", "granted"),
-                Entry("permissions", "com.example.app:android.permission.BODY_SENSORS", "granted"),
+                Entry("permissions", CAMERA, "revoked"),
+                Entry("permissions", f"{APP}:android.permission.RECORD_AUDIO", "granted"),
+                Entry("permissions", f"{APP}:android.permission.BODY_SENSORS", "granted"),
                 Entry(
                     "permissions", "com.other.app:android.permission.POST_NOTIFICATIONS", "granted"
                 ),
             ],
-            [
-                (
-                    "dumpsys package com.example.app; echo __androidctl_bulk_mark__;"
-                    " dumpsys package com.other.app; echo __androidctl_bulk_mark__"
-                ),
-            ],
+            [batch("dumpsys package com.example.app", "dumpsys package com.other.app")],
             id="permissions: one dump per package in one invocation",
         ),
         pytest.param(
-            [Entry("permissions", "com.example.app:android.permission.CAMERA", "revoked")],
+            [Entry("permissions", CAMERA, "revoked")],
             ["dumpsys package com.example.app"],
             id="permissions: one package needs no marker",
         ),
         pytest.param(
             [
-                Entry("appops", "com.example.app:CAMERA", "allow"),
-                Entry("appops", "com.example.app:RECORD_AUDIO", "ignore"),
-                Entry("appops", "com.example.app:VIBRATE", "deny"),
-                Entry("appops", "com.example.app:POST_NOTIFICATION", "deny"),
+                Entry("appops", f"{APP}:CAMERA", "allow"),
+                Entry("appops", f"{APP}:RECORD_AUDIO", "ignore"),
+                Entry("appops", f"{APP}:VIBRATE", "deny"),
+                Entry("appops", f"{APP}:POST_NOTIFICATION", "deny"),
             ],
             [
                 "cmd appops get com.example.app",
@@ -1497,43 +922,40 @@ def bulk_device() -> FakeDevice:
             id="app ops: one list per package, a get for an op it does not hold",
         ),
         pytest.param(
-            [Entry("role", "android.app.role.SMS"), Entry("role", "android.app.role.HOME")],
+            [Entry("role", SMS), Entry("role", HOME)],
             [
-                (
-                    "cmd role get-role-holders android.app.role.SMS; echo __androidctl_bulk_mark__;"
-                    " cmd role get-role-holders android.app.role.HOME; echo __androidctl_bulk_mark__"
-                ),
+                batch(
+                    "cmd role get-role-holders android.app.role.SMS",
+                    "cmd role get-role-holders android.app.role.HOME",
+                )
             ],
             id="roles: batched into one invocation",
         ),
         pytest.param(
-            [Entry("role", "android.app.role.SMS")],
+            [Entry("role", SMS)],
             ["cmd role get-role-holders android.app.role.SMS"],
             id="role: one role needs no marker",
         ),
         pytest.param(
-            [
-                Entry("deviceidle", "com.example.app"),
-                Entry("deviceidle", "com.other.app"),
-            ],
+            [Entry("deviceidle", APP), Entry("deviceidle", "com.other.app")],
             ["cmd deviceidle whitelist"],
             id="device idle: one whitelist shared",
         ),
         pytest.param(
-            [Entry("standby", "com.example.app")],
+            [Entry("standby", APP)],
             ["am get-standby-bucket com.example.app"],
             id="standby: one read per entry",
         ),
         pytest.param(
-            [Entry("locale", "com.example.app")],
+            [Entry("locale", APP)],
             ["cmd locale get-app-locales com.example.app"],
             id="locale: one read per entry",
         ),
         pytest.param(
             [
-                Entry("applinks", "com.example.app"),
-                Entry("applinks_domain", "com.example.app:example.com"),
-                Entry("applinks_selection", "com.example.app:example.com"),
+                Entry("applinks", APP),
+                Entry("applinks_domain", f"{APP}:example.com"),
+                Entry("applinks_selection", f"{APP}:example.com"),
             ],
             ["pm get-app-links --user 0 com.example.app"],
             id="app links: three stores share one read",
@@ -1550,50 +972,115 @@ def test_read_many_agrees_with_the_per_entry_read(entries: list[Entry], calls: l
         assert got[key(entry)] == store_for(entry).read(device, entry), key(entry)
 
 
+def test_read_many_batches_package_tables_and_only_rechecks_missing_ops() -> None:
+    entries = [
+        Entry("applinks_selection", "com.other.app:example.com"),
+        Entry("appops", "com.example.app:CAMERA"),
+        Entry("applinks", "com.empty"),
+        Entry("appops", "com.empty:CAMERA"),
+        Entry("applinks_domain", "com.example.app:example.com"),
+        Entry("appops", "com.other.app:CAMERA"),
+        Entry("applinks", "com.other.app"),
+        Entry("appops", "com.example.app:VIBRATE"),
+        Entry("applinks_selection", "com.example.app:example.com"),
+    ]
+    device = bulk_device()
+    ops = "cmd appops get"
+    links = "pm get-app-links --user 0"
+    device.answers.update(
+        {
+            f"{ops} com.empty": "",
+            f"{ops} com.empty CAMERA": "No operations.\nDefault mode: ignore\n",
+            f"{ops} com.other.app": "  Uid mode: CAMERA: deny; time=+1h  ",
+            f"{ops} com.other.app CAMERA": "CAMERA: deny",
+            f"{ops} com.example.app VIBRATE": "Default mode: allow\n",
+            f"{links} com.other.app": (
+                "  Verification link handling allowed: false\n"
+                "  Selection state:\n    Disabled:\n      example.com"
+            ),
+            f"{links} com.empty": "",
+        }
+    )
+    got = read_many(device, entries)
+    assert device.reads == [
+        batch(f"{ops} com.example.app", f"{ops} com.empty", f"{ops} com.other.app"),
+        f"{ops} com.empty CAMERA",
+        f"{ops} com.example.app VIBRATE",
+        batch(f"{links} com.other.app", f"{links} com.empty", f"{links} com.example.app"),
+    ]
+    assert list(got.items()) == [(key(e), store_for(e).read(device, e)) for e in entries]
+
+
+@pytest.mark.parametrize(
+    ("section", "prefix", "suffix", "out", "want"),
+    [
+        ("appops", "cmd appops get", ":CAMERA", "CAMERA: allow", "allow"),
+        ("applinks", "pm get-app-links --user 0", "", APP_LINKS_OUTPUT, "allowed"),
+    ],
+)
+def test_ambiguous_package_dumps_retry_individually(section, prefix, suffix, out, want):
+    first, second = f"{prefix} com.a", f"{prefix} com.b"
+    device = FakeDevice({first: f"{_BULK_MARK}\n{out}", second: out})
+    entries = [Entry(section, f"com.a{suffix}"), Entry(section, f"com.b{suffix}")]
+    assert read_many(device, entries) == {key(e): (want, State.EXPLICIT) for e in entries}
+    assert device.reads == [batch(first, second), first, second]
+
+
 @pytest.mark.parametrize(
     ("entry", "want"),
     [
-        pytest.param(Entry("system", "clock"), ("24", State.EXPLICIT), id="listed value"),
-        pytest.param(Entry("system", "empty"), ("", State.EXPLICIT), id="listed empty value"),
-        pytest.param(Entry("system", "name"), ("two=parts", State.EXPLICIT), id="value holding ="),
-        pytest.param(Entry("system", "missing"), ("", State.UNSET), id="absent becomes unset"),
-        pytest.param(Entry("secure", "nulled"), ("", State.UNSET), id="listed null is unset"),
-        pytest.param(
-            Entry("permissions", "com.example.app:android.permission.CAMERA"),
-            ("revoked", State.EXPLICIT),
-            id="permission refused for user 0",
-        ),
-        pytest.param(
-            Entry("permissions", "com.example.app:android.permission.BODY_SENSORS"),
-            ("", State.UNSET),
-            id="permission absent from the dump",
-        ),
-        pytest.param(
-            Entry("appops", "com.example.app:VIBRATE"),
-            ("deny", State.IMPLICIT),
-            id="derived app op",
-        ),
-        pytest.param(
-            Entry("appops", "com.example.app:POST_NOTIFICATION"),
-            ("deny", State.IMPLICIT),
-            id="app op with no row",
-        ),
-        pytest.param(
-            Entry("role", "android.app.role.HOME"), ("", State.EXPLICIT), id="unheld role"
-        ),
-        pytest.param(
-            Entry("deviceidle", "com.other.app"), ("allow", State.IMPLICIT), id="system-excidle"
-        ),
+        (Entry("system", "clock"), ("24", State.EXPLICIT)),
+        (Entry("system", "empty"), ("", State.EXPLICIT)),
+        (Entry("system", "name"), ("two=parts", State.EXPLICIT)),
+        (Entry("system", "missing"), ("", State.UNSET)),
+        (Entry("secure", "nulled"), ("", State.UNSET)),
+        (Entry("permissions", CAMERA), ("revoked", State.EXPLICIT)),
+        (Entry("permissions", f"{APP}:android.permission.BODY_SENSORS"), ("", State.UNSET)),
+        (Entry("appops", f"{APP}:VIBRATE"), ("deny", State.IMPLICIT)),
+        (Entry("appops", f"{APP}:POST_NOTIFICATION"), ("deny", State.IMPLICIT)),
+        (Entry("role", HOME), ("", State.EXPLICIT)),
+        (Entry("deviceidle", "com.other.app"), ("allow", State.IMPLICIT)),
     ],
+    ids=lambda arg: key(arg) if isinstance(arg, Entry) else None,
 )
 def test_read_many_states(entry: Entry, want: tuple[str, State]) -> None:
     assert read_many(bulk_device(), [entry])[key(entry)] == want
 
 
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [Entry("permissions", "com.a:CAMERA"), Entry("permissions", "com.b:CAMERA")],
+        [Entry("appops", "com.a:CAMERA"), Entry("appops", "com.b:CAMERA")],
+        [Entry("applinks", "com.a"), Entry("applinks_domain", "com.b:example.com")],
+        [Entry("role", "android.app.role.SMS"), Entry("role", "android.app.role.HOME")],
+        [Entry("secure", "one"), Entry("secure", "two")],
+        [Entry("telephony", "one"), Entry("telephony", "two")],
+    ],
+)
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_read_many_propagates_a_failed_batch_member(entries, fail_at):
+    class LocalShell(FakeDevice):
+        def read(self, command: str) -> str:
+            # Use real shell exit semantics, but only local stub functions.
+            script = (
+                f"PATH=; n=0; check() {{ n=$((n+1)); [ $n != {fail_at} ]; }}; "
+                "dumpsys() { check; }; cmd() { check; }; pm() { check; }; "
+                "settings() { check; }; " + command
+            )
+            result = subprocess.run(
+                ["sh", "-c", script], check=False, capture_output=True, text=True
+            )
+            if result.returncode:
+                raise AdbError(f"exit {result.returncode}")
+            return result.stdout
+
+    with pytest.raises(AdbError, match="exit 1"):
+        read_many(LocalShell(), entries)
+
+
 def test_a_second_packages_permission_is_not_answered_by_the_first_packages_dump() -> None:
-    # package one refuses CAMERA and never held POST_NOTIFICATIONS; package two
-    # grants both. A dump answered across the boundary would report one's
-    # values for two.
+    # Only the second package grants both permissions. Don't leak across dumps.
     entries = [
         Entry("permissions", "com.example.app:android.permission.POST_NOTIFICATIONS", "granted"),
         Entry("permissions", "com.other.app:android.permission.CAMERA", "revoked"),
@@ -1617,37 +1104,33 @@ def test_a_second_packages_permission_is_not_answered_by_the_first_packages_dump
     )
 
 
-def test_the_settings_list_and_the_get_fallback_agree() -> None:
+@pytest.mark.parametrize(
+    ("namespace", "prefix"), [("secure", "settings"), ("telephony", "cmd device_config")]
+)
+def test_read_many_never_confuses_a_continuation_for_another_key(namespace, prefix):
     device = FakeDevice(
         {
-            # `folded` continues on a second line, so the list cannot carry it and
-            # `get` has to answer. `missing` is absent from the list altogether.
-            "settings list secure": "answered=1\nempty=\nfolded=first line\nsecond line\n",
-            "settings get secure answered": "1\n",
-            "settings get secure empty": "\n",
-            "settings get secure folded": "first line\nsecond line\n",
-            "settings get secure missing": "null\n",
+            f"{prefix} list {namespace}": "one=first\nother=second\n",
+            f"{prefix} get {namespace} one": "first\nother=second\n",
+            f"{prefix} get {namespace} other": "null\n",
         }
     )
-    entries = [
-        Entry("secure", "answered"),
-        Entry("secure", "empty"),
-        Entry("secure", "folded"),
-        Entry("secure", "missing"),
-    ]
-    got = read_many(device, entries)
+    entries = [Entry(namespace, "one"), Entry(namespace, "other")]
+    assert read_many(device, entries) == {
+        f"{namespace}/one": ("first\nother=second", State.EXPLICIT),
+        f"{namespace}/other": ("", State.UNSET),
+    }
 
-    assert device.reads == [
-        "settings list secure",
-        "settings get secure folded",
-        "settings get secure missing",
-    ]
-    for entry in entries:
-        assert got[key(entry)] == store_for(entry).read(device, entry), key(entry)
-    assert got["secure/answered"] == ("1", State.EXPLICIT)
-    assert got["secure/empty"] == ("", State.EXPLICIT)
-    assert got["secure/folded"] == ("first line\nsecond line", State.EXPLICIT)
-    assert got["secure/missing"] == ("", State.UNSET)
+
+def test_ambiguous_marker_in_a_setting_retries_individual_gets():
+    first, second = "settings get secure one", "settings get secure two"
+    value = f"first\n{_BULK_MARK}\nsecond"
+    device = FakeDevice({first: value + "\n", second: "2\n"})
+    assert read_many(device, [Entry("secure", "one"), Entry("secure", "two")]) == {
+        "secure/one": (value, State.EXPLICIT),
+        "secure/two": ("2", State.EXPLICIT),
+    }
+    assert device.reads == [batch(first, second), first, second]
 
 
 def test_read_many_reads_nothing_for_an_empty_profile() -> None:

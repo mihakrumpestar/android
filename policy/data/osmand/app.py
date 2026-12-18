@@ -1,20 +1,7 @@
-"""OsmAnd: offline maps, restored from one settings export.
+"""OsmAnd: restore profiles, favorites, history and voices from a private export."""
 
-The export carries the profiles, the favorites, the search and navigation
-history and the voice resources, so a fresh phone gets the same OsmAnd back in
-one import. It is stored in the private tree because the history and the
-favorites are the user's own data.
-
-The import dialog selects a whole section when its title is tapped, so the walk
-needs one tap per section. The file picker's roots drawer has no label the dump
-can reach, so the drawer and Downloads are tapped by point on a 1080x2340
-screen.
-"""
-
-from uiu.dsl import app, launch, push, scroll, shell, sleep, tap
-
-ROOTS = "input tap 79 168"  # the picker's roots icon, top left
-DOWNLOADS = "input tap 300 975"  # the Downloads row of the roots drawer
+from uiu.dsl import app, launch, shell, sleep, tap
+from uiu.workflows import pick_download, push_download, scroll_and_tap, tap_when_ready
 
 APP = app(
     package="net.osmand.plus",
@@ -24,43 +11,30 @@ APP = app(
         "android.permission.ACCESS_COARSE_LOCATION": ("granted", "approximate position"),
         "android.permission.POST_NOTIFICATIONS": ("granted", "navigation notices"),
     },
-    appops={
-        "MANAGE_EXTERNAL_STORAGE": ("allow", "read maps from any folder"),
-    },
+    appops={"MANAGE_EXTERNAL_STORAGE": ("allow", "read maps from any folder")},
     restore=[
-        push("{{artifact}}", "/sdcard/Download/{{artifact}}"),
-        # A push writes the file but no MediaStore row, and the picker lists
-        # folders from the store, so the volume is rescanned first.
-        shell("content call --uri content://media --method scan_volume --arg external_primary"),
+        *push_download(),
         launch("net.osmand.plus/.activities.MapActivity", clear=True),
         sleep(4),
-        # The first run on a new phone offers the local map; the import below
-        # does not need it.
+        # Skip the first-run local map offer.
         tap(text="Close", optional=True),
-        tap(desc="Back to menu"),
+        *tap_when_ready(desc="Back to menu"),
         sleep(1),
-        # Settings sits below the menu's fold and below the settings list's fold.
-        scroll("down", times=3),
-        tap(text="Settings"),
+        *scroll_and_tap(text="Settings", times=3),
         sleep(1),
-        scroll("down", times=3),
-        tap(text="Import/export"),
-        tap(text="Import from file"),
+        *scroll_and_tap(text="Import/export", times=3),
+        *tap_when_ready(text="Import from file"),
+        # This picker's roots icon is unlabelled. Let the toolbar settle before
+        # tapping its top-left corner on the 1080x2340 screen.
         sleep(2),
-        shell(ROOTS),
-        sleep(1),
-        shell(DOWNLOADS),
-        sleep(2),
-        tap(text="{{artifact}}"),
-        sleep(3),
+        *pick_download(open_roots=(shell("input tap 79 168"),)),
         # One tap on a section title selects everything under it.
-        tap(text="Settings"),
+        *tap_when_ready(text="Settings"),
         tap(text="My Places"),
         tap(text="Resources"),
         tap(text="Continue"),
         sleep(3),
-        # The conflict screen appears when the phone already holds profiles of
-        # the same name; the export is the version that should win.
+        # Prefer the export over any same-name profiles already on the phone.
         tap(text="Replace all", optional=True),
         sleep(5),
         tap(text="Restart", optional=True),

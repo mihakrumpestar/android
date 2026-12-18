@@ -24,6 +24,7 @@ CHOOSER_SCREEN = xml_screen(
         clickable=True,
     ),
 )
+CHOOSING = [CHOOSER_SCREEN, VIEWER_SCREEN, CHOOSER_SCREEN]
 
 
 def photo_device(screens, activities, last_choice=AVES):
@@ -56,28 +57,24 @@ def setup(secrets, device):
     return commands.setup(store, PACKAGE, None, device=device, out=io.StringIO())
 
 
-def test_aves_setup_sets_and_checks_the_photo_default(tmp_path):
-    device = photo_device(
-        [CHOOSER_SCREEN, VIEWER_SCREEN, CHOOSER_SCREEN], [RESOLVER, RESOLVER, AVES]
-    )
-
+@pytest.mark.parametrize(
+    "screens,activities,taps",
+    [
+        (CHOOSING, [RESOLVER, RESOLVER, AVES], [(50, 50), (150, 50)]),
+        (VIEWER_SCREEN, [AVES, AVES, AVES], []),
+    ],
+    ids=["choose", "already-default"],
+)
+def test_aves_setup_sets_and_checks_the_photo_default(tmp_path, screens, activities, taps):
+    device = photo_device(screens, activities)
     assert setup(tmp_path, device) == 0
-    assert device.taps == [(50, 50), (150, 50)]
+    assert device.taps == taps
     assert all("-t 'image/*'" in command for command in device.shells)
-
-
-def test_aves_setup_does_not_tap_when_already_the_default(tmp_path):
-    device = photo_device(VIEWER_SCREEN, [AVES, AVES, AVES])
-
-    assert setup(tmp_path, device) == 0
-    assert device.taps == []
 
 
 def test_aves_setup_does_not_commit_a_different_chooser_selection(tmp_path):
     device = photo_device(
-        [CHOOSER_SCREEN, VIEWER_SCREEN, CHOOSER_SCREEN],
-        [RESOLVER, RESOLVER],
-        last_choice="example.viewer/.PhotoActivity",
+        CHOOSING, [RESOLVER, RESOLVER], last_choice="example.viewer/.PhotoActivity"
     )
 
     with pytest.raises(StepError, match="Aves Libre is not the chooser selection"):
@@ -87,9 +84,7 @@ def test_aves_setup_does_not_commit_a_different_chooser_selection(tmp_path):
 
 
 def test_aves_setup_fails_if_the_default_did_not_stick(tmp_path):
-    device = photo_device(
-        [CHOOSER_SCREEN, VIEWER_SCREEN, CHOOSER_SCREEN], [RESOLVER, RESOLVER, RESOLVER]
-    )
+    device = photo_device(CHOOSING, [RESOLVER, RESOLVER, RESOLVER])
 
     with pytest.raises(StepError, match="Aves Libre was not saved as the default photo viewer"):
         setup(tmp_path, device)

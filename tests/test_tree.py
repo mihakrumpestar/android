@@ -34,17 +34,11 @@ def test_nodes_keep_document_order():
 
 
 def test_selector_matches_every_field_it_sets():
-    nodes = screen(
-        xml_node(
-            text="Import/export", desc="Export", cls="android.widget.Button", id="app:id/button"
-        )
-    )
+    button = "android.widget.Button"
+    nodes = screen(xml_node(text="Import/export", desc="Export", cls=button, id="app:id/button"))
     assert resolve(nodes, Selector(desc="Export")).index == 0
     assert resolve(nodes, Selector(text="Import/export")).index == 0
-    assert (
-        resolve(nodes, Selector(text_contains="Import", class_name="android.widget.Button")).index
-        == 0
-    )
+    assert resolve(nodes, Selector(text_contains="Import", class_name=button)).index == 0
     assert resolve(nodes, Selector(resource_id="app:id/button")).index == 0
     with pytest.raises(NoMatch):
         resolve(nodes, Selector(text="Import/export", desc="Import"))
@@ -72,36 +66,26 @@ def test_malformed_bounds_are_empty_not_fatal():
     assert nodes[0].bounds.empty
 
 
-def test_label_inside_a_switch_taps_the_switch():
+@pytest.mark.parametrize(
+    "text,label,bounds,checked",
+    [
+        ("Wi-Fi", "[380,10,500,90]", (380, 10, 500, 90), True),
+        ("Lock Settings", "[20,20,400,80]", (900, 10, 980, 90), False),
+        # A two-line row's switch starts below the title's centre.
+        ("Allow installation of add-ons", "[45,1889,624,1950]", (903, 1936, 1035, 2012), True),
+    ],
+    ids=["inside-switch", "sibling-right", "two-line-row"],
+)
+def test_label_taps_its_switch(text, label, bounds, checked):
+    x1, y1, x2, y2 = bounds
+    switch = f"[{x1},{y1},{x2},{y2}]"
     nodes = screen(
-        xml_node(text="Wi-Fi", bounds="[380,10,500,90]"),
-        xml_node(
-            cls="android.widget.Switch", checkable=True, checked=True, bounds="[380,10,500,90]"
-        ),
+        xml_node(text=text, bounds=label),
+        xml_node(cls="android.widget.Switch", checkable=True, checked=checked, bounds=switch),
     )
-    label = resolve(nodes, Selector(text="Wi-Fi"))
-    assert hit_target(nodes, label).checkable
-
-
-def test_sibling_switch_to_the_right_taps_the_switch():
-    nodes = screen(
-        xml_node(text="Lock Settings", bounds="[20,20,400,80]"),
-        xml_node(cls="android.widget.Switch", checkable=True, bounds="[900,10,980,90]"),
-    )
-    label = resolve(nodes, Selector(text="Lock Settings"))
-    assert hit_target(nodes, label).bounds == Rect(900, 10, 980, 90)
-
-
-def test_sibling_switch_centred_over_a_two_line_row_taps_the_switch():
-    """The title sits above the row's centre, so the switch starts below it."""
-    nodes = screen(
-        xml_node(text="Allow installation of add-ons", bounds="[45,1889,624,1950]"),
-        xml_node(
-            cls="android.widget.Switch", checkable=True, checked=True, bounds="[903,1936,1035,2012]"
-        ),
-    )
-    label = resolve(nodes, Selector(text="Allow installation of add-ons"))
-    assert hit_target(nodes, label).checkable
+    target = hit_target(nodes, resolve(nodes, Selector(text=text)))
+    assert target.checkable
+    assert target.bounds == Rect(*bounds)
 
 
 def test_radio_to_the_left_of_the_label_taps_the_radio():
@@ -125,8 +109,7 @@ def test_plain_row_taps_the_clickable_container():
 
 def test_unlabelled_node_is_its_own_target():
     nodes = screen(xml_node(cls="android.widget.ImageView", clickable=True, bounds="[0,0,50,50]"))
-    node = nodes[0]
-    assert hit_target(nodes, node) is node
+    assert hit_target(nodes, nodes[0]) is nodes[0]
 
 
 def test_probe_prints_paste_ready_selectors():
@@ -202,10 +185,8 @@ def test_probe_rank_counts_the_field_the_selector_names():
         xml_node(text="Delete", clickable=True, bounds="[0,120,100,170]"),
     )
 
-    rows = probe_rows(nodes)
-
     # The middle row is described as Remove, but resolve(text="Delete") still
     # matches it, so the third Delete is index 2, not index 1.
-    selectors = [row.selector for row in rows]
+    selectors = [row.selector for row in probe_rows(nodes)]
     assert '{"index": 2, "text": "Delete"}' in selectors
     assert '{"index": 1, "text": "Delete"}' not in selectors

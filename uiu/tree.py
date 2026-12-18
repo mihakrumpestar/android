@@ -1,10 +1,4 @@
-"""The accessibility tree as parsed nodes: selectors, tap targets, probe rows.
-
-A UIAutomator dump is an XML copy of the screen. Each `node` element carries the
-text a person sees, a resource id, a content description, a class name and a
-pixel rectangle. This module turns that into a flat list, and every step matches
-selectors against it.
-"""
+"""Match selectors, route taps and render probe rows from a flat UIAutomator tree."""
 
 from __future__ import annotations
 
@@ -73,29 +67,24 @@ class Selector:
         )
 
     def matches(self, node: Node) -> bool:
-        if self.text and node.text != self.text:
-            return False
-        if self.resource_id and node.resource_id != self.resource_id:
-            return False
-        if self.desc and node.desc != self.desc:
-            return False
-        if self.text_contains and self.text_contains not in node.text:
-            return False
-        return not self.class_name or node.class_name == self.class_name
+        return (
+            (not self.text or node.text == self.text)
+            and (not self.resource_id or node.resource_id == self.resource_id)
+            and (not self.desc or node.desc == self.desc)
+            and (not self.text_contains or self.text_contains in node.text)
+            and (not self.class_name or node.class_name == self.class_name)
+        )
 
     def __str__(self) -> str:
-        parts = []
-        for name, value in (
+        fields = (
             ("text", self.text),
             ("id", self.resource_id),
             ("desc", self.desc),
             ("textContains", self.text_contains),
             ("class", self.class_name),
-        ):
-            if value:
-                parts.append(f"{name}={value}")
-        if self.index:
-            parts.append(f"index={self.index}")
+            ("index", self.index),
+        )
+        parts = [f"{name}={value}" for name, value in fields if value]
         return "{" + ", ".join(parts) + "}"
 
 
@@ -104,10 +93,9 @@ def _bounds(text: str) -> Rect:
     if len(digits) != 4:
         return Rect(0, 0, 0, 0)
     try:
-        x1, y1, x2, y2 = (int(part) for part in digits)
+        return Rect(*map(int, digits))
     except ValueError:
         return Rect(0, 0, 0, 0)
-    return Rect(x1, y1, x2, y2)
 
 
 def parse_dump(xml: str) -> list[Node]:
@@ -116,22 +104,21 @@ def parse_dump(xml: str) -> list[Node]:
         root = ElementTree.fromstring(xml)
     except ElementTree.ParseError as error:
         raise TreeError(f"parsing dump: {error}") from error
-    nodes: list[Node] = []
-    for element in root.iter("node"):
-        nodes.append(
-            Node(
-                index=len(nodes),
-                text=element.get("text", ""),
-                resource_id=element.get("resource-id", ""),
-                desc=element.get("content-desc", ""),
-                class_name=element.get("class", ""),
-                package=element.get("package", ""),
-                checkable=element.get("checkable") == "true",
-                checked=element.get("checked") == "true",
-                clickable=element.get("clickable") == "true",
-                bounds=_bounds(element.get("bounds", "")),
-            )
+    nodes = [
+        Node(
+            index=index,
+            text=element.get("text", ""),
+            resource_id=element.get("resource-id", ""),
+            desc=element.get("content-desc", ""),
+            class_name=element.get("class", ""),
+            package=element.get("package", ""),
+            checkable=element.get("checkable") == "true",
+            checked=element.get("checked") == "true",
+            clickable=element.get("clickable") == "true",
+            bounds=_bounds(element.get("bounds", "")),
         )
+        for index, element in enumerate(root.iter("node"))
+    ]
     if not nodes:
         raise TreeError("dump has no nodes")
     return nodes
@@ -151,39 +138,24 @@ def resolve(nodes: list[Node], selector: Selector) -> Node:
     raise NoMatch(f"no matching node for {selector} ({found} match(es))")
 
 
-def _smallest(nodes: list[Node], predicate, x: int, y: int) -> Node | None:
-    best = None
-    for node in nodes:
-        if not predicate(node) or node.bounds.empty or not node.bounds.contains(x, y):
-            continue
-        if best is None or node.bounds.area < best.bounds.area:
-            best = node
-    return best
-
-
 def _same_row_switch(nodes: list[Node], label: Node) -> Node | None:
-    """A checkable control in the label's row, to its left or right.
+    """Find the nearest radio on the left or switch on the right.
 
-    The vertical test is overlap, not the label's centre: a two-line row puts the
-    switch beside the title and its summary, so its top can start below the
-    title's centre. A radio row puts its control to the left of the label, a
-    switch row to the right, and the nearest one wins.
+    A two-line row's switch can start below the title's centre. Require vertical
+    overlap, but not just touching edges, which belong to adjacent rows.
     """
     best, best_distance = None, 0
+    row = label.bounds
     for node in nodes:
-        if not node.checkable or node.bounds.empty:
+        box = node.bounds
+        if not node.checkable or box.empty or box.y2 <= row.y1 or box.y1 >= row.y2:
             continue
-        # Strict overlap: a control whose edge only touches the label's edge is
-        # in the row above or below it.
-        if node.bounds.y2 <= label.bounds.y1 or node.bounds.y1 >= label.bounds.y2:
-            continue
-        if node.bounds.x1 >= label.bounds.x2:
-            distance = node.bounds.x1 - label.bounds.x2
-        elif node.bounds.x2 <= label.bounds.x1:
-            distance = label.bounds.x1 - node.bounds.x2
+        if box.x1 >= row.x2:
+            distance = box.x1 - row.x2
+        elif box.x2 <= row.x1:
+            distance = row.x1 - box.x2
         else:
-            # Horizontally overlapping the label means the control is part of
-            # it, which the smallest-checkable rule already covers.
+            # Overlapping controls are handled by the smallest-checkable rule.
             continue
         if best is None or distance < best_distance:
             best, best_distance = node, distance
@@ -191,46 +163,39 @@ def _same_row_switch(nodes: list[Node], label: Node) -> Node | None:
 
 
 def hit_target(nodes: list[Node], node: Node) -> Node:
-    """The node a tap on `node` should actually hit.
-
-    A settings row often reports its state on a switch inside the row, so the
-    smallest checkable node under the label wins. A row whose switch is a
-    sibling to its right is covered by the row rule instead.
-    """
+    """Prefer a settings row's state-bearing control over its clickable container."""
     x, y = node.bounds.centre
+    under = [
+        n
+        for n in nodes
+        if (n.checkable or n.clickable) and not n.bounds.empty and n.bounds.contains(x, y)
+    ]
+
+    def area(item: Node) -> int:
+        return item.bounds.area
+
     return (
-        _smallest(nodes, lambda item: item.checkable, x, y)
+        min((n for n in under if n.checkable), key=area, default=None)
         or _same_row_switch(nodes, node)
-        or _smallest(nodes, lambda item: item.clickable, x, y)
+        or min((n for n in under if n.clickable), key=area, default=None)
         or node
     )
 
 
 def label_of(node: Node) -> tuple[str, str]:
     """The field to write into a selector, preferring what a person sees."""
-    if node.desc:
-        return "desc", node.desc
-    if node.text:
-        return "text", node.text
-    if node.resource_id:
-        return "id", node.resource_id
+    for field in ("desc", "text", "id"):
+        if value := field_value(node, field):
+            return field, value
     return "", ""
 
 
 def field_value(node: Node, field: str) -> str:
-    """The value a selector written on this field matches against."""
-    if field == "desc":
-        return node.desc
-    if field == "text":
-        return node.text
-    if field == "id":
-        return node.resource_id
-    return ""
+    return {"desc": node.desc, "text": node.text, "id": node.resource_id}.get(field, "")
 
 
 def kind_of(node: Node) -> str:
-    leaf = node.class_name.rsplit(".", 1)[-1].lower()
-    return leaf or "node"
+    return node.class_name.rpartition(".")[2].lower() or "node"
 
 
 def _selector_json(field: str, value: str, class_name: str | None, index: int | None) -> str:
@@ -256,84 +221,52 @@ class ProbeRow:
 def probe_rows(
     nodes: list[Node], focus: str | None = None, show_all: bool = False
 ) -> list[ProbeRow]:
-    """One row per control, with the smallest selector that reaches it.
+    """Show one selector per tap target, disambiguating by class before index."""
+    chosen: dict[int, tuple[Node, Node]] = {}
 
-    Nodes whose taps route to the same control collapse into one line, so a
-    settings row rendered as three nodes becomes one instruction. A label that
-    two controls share is told apart by class where the classes differ, and by
-    index where they do not.
-    """
-    labeled: list[Node] = []
+    def score(node: Node, target: Node) -> tuple[bool, bool]:
+        # Prefer readable labels to ids, then prefer the control's own bounds.
+        return label_of(node)[0] == "id", node.bounds != target.bounds
+
     for node in nodes:
         field, _ = label_of(node)
-        if not field:
+        interactive = node.clickable or node.checkable or "EditText" in node.class_name
+        if not field or (field == "id" and not show_all and not interactive):
             continue
-        if (
-            not show_all
-            and not node.clickable
-            and not node.checkable
-            and field == "id"
-            and "EditText" not in node.class_name
-        ):
-            continue
-        labeled.append(node)
-
-    chosen: dict[int, int] = {}
-    order: list[int] = []
-
-    def score(node: Node, target: Node) -> int:
-        field, _ = label_of(node)
-        points = 2 if field == "id" else 0
-        if node.bounds != target.bounds:
-            points += 1
-        return points
-
-    for position, node in enumerate(labeled):
         target = hit_target(nodes, node)
-        if target.index not in chosen:
-            chosen[target.index] = position
-            order.append(target.index)
-            continue
-        previous = chosen[target.index]
-        if score(node, target) < score(labeled[previous], target):
-            chosen[target.index] = position
+        previous = chosen.get(target.index)
+        if previous is None or score(node, target) < score(previous[0], target):
+            chosen[target.index] = node, target
 
-    groups: dict[tuple[str, str], list[int]] = {}
-    rows: list[ProbeRow] = []
-    for target_index in order:
-        node = labeled[chosen[target_index]]
-        target = hit_target(nodes, node)
+    groups: dict[tuple[str, str], list[Node]] = {}
+    for node, _ in chosen.values():
+        groups.setdefault(label_of(node), []).append(node)
+
+    focus_package = focus.partition("/")[0] if focus else ""
+    rows = []
+    for node, target in chosen.values():
         field, value = label_of(node)
-        groups.setdefault((field, value), []).append(len(rows))
         notes = [kind_of(target)]
-        focus_package = focus.split("/", 1)[0] if focus else ""
         if node.package and focus_package and node.package != focus_package:
             notes.append("in " + node.package)
         if target.checkable and target.checked:
             notes.append("checked")
-        rows.append(ProbeRow(_selector_json(field, value, None, None), notes))
 
-    for position, row in enumerate(rows):
-        node = labeled[chosen[order[position]]]
-        field, value = label_of(node)
+        class_name = rank = None
         group = groups[(field, value)]
         if len(group) > 1:
-            classes = {labeled[chosen[order[index]]].class_name for index in group}
-            if len(classes) == len(group):
-                row.selector = _selector_json(field, value, node.class_name, None)
-                row.notes.append("label shared, class tells them apart")
+            if len({other.class_name for other in group}) == len(group):
+                class_name = node.class_name
+                notes.append("label shared, class tells them apart")
             else:
-                # The rank must count what a selector on this field would match,
-                # not what each node's preferred label happens to be. A node with
-                # both text and a description is counted by resolve(text=...),
-                # and would otherwise be skipped here.
+                # resolve(text=...) also counts nodes labelled by their description.
                 rank = sum(
                     1
                     for other in nodes
                     if other.index < node.index and field_value(other, field) == value
                 )
-                row.selector = _selector_json(field, value, None, rank)
-                row.notes.append(f"{len(group)} share label and class")
+                notes.append(f"{len(group)} share label and class")
+        rows.append(ProbeRow(_selector_json(field, value, class_name, rank), notes))
     return rows
 
 

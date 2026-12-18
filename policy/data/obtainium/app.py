@@ -2,24 +2,17 @@
 
 from urllib.parse import quote
 
-from uiu.dsl import (
-    app,
-    assert_checked,
-    if_absent,
-    key,
-    launch,
-    pull,
-    push,
-    scroll,
-    shell,
-    sleep,
-    tap,
-    wait,
-)
+from uiu.dsl import app, assert_checked, key, launch, pull, shell, sleep, tap, wait
+from uiu.workflows import pick_download, push_download, tap_when_ready
 
 _EXPORT_FOLDER = "uiu-backup-tmp/obtainium"
 _EXPORT_URI = "content://com.android.externalstorage.documents/tree/" + quote(
     f"primary:{_EXPORT_FOLDER}", safe=""
+)
+OPEN_IMPORT_EXPORT = (
+    launch("{{package}}/.MainActivity", clear=True),
+    *tap_when_ready(desc="Settings", timeout=30),
+    *tap_when_ready(desc="Import/export", class_name="android.widget.Button"),
 )
 
 APP = app(
@@ -62,11 +55,7 @@ APP = app(
             "}}'"
         ),
         key("KEYCODE_HOME"),
-        launch("dev.imranr.obtainium/.MainActivity", clear=True),
-        wait(desc="Settings"),
-        tap(desc="Settings"),
-        wait(desc="Import/export", class_name="android.widget.Button"),
-        tap(desc="Import/export", class_name="android.widget.Button"),
+        *OPEN_IMPORT_EXPORT,
         wait(desc="Obtainium export", class_name="android.widget.Button"),
         # A partial export can erase the private overlay. Require a full manual
         # export without changing any persisted settings.
@@ -78,8 +67,7 @@ APP = app(
             False, desc="Export installed apps only", class_name="android.widget.Switch"
         ),
         tap(desc="Obtainium export", class_name="android.widget.Button"),
-        wait(desc="Continue"),
-        tap(desc="Continue"),
+        *tap_when_ready(desc="Continue"),
         pull(
             # Match timestamped manual exports, not the -auto suffix.
             f"/sdcard/{_EXPORT_FOLDER}/obtainium-export-????-??-??T??-??-??.[0-9]*[0-9].json",
@@ -89,34 +77,12 @@ APP = app(
     ],
     restore=[
         key("KEYCODE_HOME"),
-        push("{{artifact}}", "/sdcard/Download/{{artifact}}"),
-        # A push writes the file but no MediaStore row, and the picker lists
-        # folders from the store, so the volume is rescanned first.
-        shell("content call --uri content://media --method scan_volume --arg external_primary"),
-        launch("dev.imranr.obtainium/.MainActivity", clear=True),
-        wait(desc="Settings", timeout=30),
-        tap(desc="Settings"),
-        wait(desc="Import/export", class_name="android.widget.Button"),
-        tap(desc="Import/export", class_name="android.widget.Button"),
-        wait(desc="Obtainium import", class_name="android.widget.Button"),
-        tap(desc="Obtainium import", class_name="android.widget.Button"),
-        # The picker opens at the last used folder and keeps a search box open
-        # between runs, so the walk goes through the roots list to Download.
-        sleep(2),
-        tap(desc="Show roots"),
-        sleep(1),
-        if_absent(text="Downloads", steps=[tap(desc="Show roots"), sleep(1)]),
-        wait(text="Downloads"),
-        tap(text="Downloads"),
-        sleep(1),
-        if_absent(
-            text_contains="{{artifact}}",
-            steps=[scroll("down", times=8, until={"text_contains": "{{artifact}}"})],
-        ),
-        tap(id="android:id/title", text_contains="{{artifact}}"),
-        wait(desc="Continue", timeout=20),
-        tap(desc="Continue"),
-        sleep(3),
+        *push_download(),
+        *OPEN_IMPORT_EXPORT,
+        *tap_when_ready(desc="Obtainium import", class_name="android.widget.Button"),
+        *pick_download(),
+        *tap_when_ready(desc="Continue", timeout=20),
+        sleep(3),  # Let the import finish before the runner removes the file.
     ],
     omit=[
         "appVersion",

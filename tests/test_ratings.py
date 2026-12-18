@@ -1,17 +1,10 @@
 """Ratings: the upstream list, its ETag cache, and the offline fallback."""
 
-from __future__ import annotations
+from dataclasses import dataclass, field
 
 import pytest
 
-from androidctl.ratings import (
-    UAD_BRANCH,
-    UAD_URL,
-    Rating,
-    Ratings,
-    RatingsError,
-    load_ratings,
-)
+from androidctl.ratings import UAD_BRANCH, UAD_URL, Rating, Ratings, RatingsError, load_ratings
 
 LIST = (
     b'{"com.a":{"removal":"Recommended","list":"Oem","description":"An app.",'
@@ -19,27 +12,19 @@ LIST = (
 )
 
 
+@dataclass
 class Fetch:
-    """A stand-in for the network, recording the URL and ETag it was sent."""
-
-    def __init__(
-        self,
-        status: int,
-        body: bytes | None = None,
-        etag: str = "",
-        error: Exception | None = None,
-    ):
-        self.status = status
-        self.body = body
-        self.result_etag = etag
-        self.error = error
-        self.calls: list[tuple[str, str]] = []
+    status: int
+    body: bytes | None = None
+    etag: str = ""
+    error: Exception | None = None
+    calls: list[tuple[str, str]] = field(default_factory=list)
 
     def __call__(self, url: str, etag: str) -> tuple[int, bytes | None, str]:
         self.calls.append((url, etag))
         if self.error is not None:
             raise self.error
-        return self.status, self.body, self.result_etag
+        return self.status, self.body, self.etag
 
 
 def test_revalidates_with_the_stored_etag(tmp_path):
@@ -77,50 +62,32 @@ def test_a_response_without_an_etag_drops_the_stale_one(tmp_path):
     assert not (tmp_path / "uad_lists.etag").exists()
 
 
-def test_offline_uses_the_cache(tmp_path):
+@pytest.mark.parametrize(
+    "fetch, detail",
+    [
+        (Fetch(0, error=OSError("network unreachable")), "network unreachable"),
+        (Fetch(500), "500 Internal Server Error"),
+    ],
+)
+def test_fetch_failure_uses_the_cache(tmp_path, fetch, detail):
     (tmp_path / "uad_lists.json").write_bytes(b'{"com.a":{"removal":"Oem"}}')
-    fetch = Fetch(0, error=OSError("network unreachable"))
-
     ratings = load_ratings(tmp_path, "u", fetch)
-
     assert ratings.source == "cache"
-    assert "network unreachable" in ratings.detail
+    assert ratings.detail == detail
     assert ratings.by_package["com.a"].removal == "Oem"
 
 
-def test_offline_without_a_cache_fails(tmp_path):
-    with pytest.raises(RatingsError):
-        load_ratings(tmp_path, "u", Fetch(0, error=OSError("offline")))
-
-
-def test_not_modified_without_a_cache_fails(tmp_path):
-    with pytest.raises(RatingsError, match="304"):
-        load_ratings(tmp_path, "u", Fetch(304))
-
-
-def test_an_error_status_uses_the_cache(tmp_path):
-    (tmp_path / "uad_lists.json").write_bytes(b'{"com.a":{"removal":"Oem"}}')
-
-    ratings = load_ratings(tmp_path, "u", Fetch(500))
-
-    assert ratings.source == "cache"
-    assert ratings.detail == "500 Internal Server Error"
-    assert ratings.by_package["com.a"].removal == "Oem"
-
-
-def test_an_error_status_without_a_cache_fails(tmp_path):
-    with pytest.raises(RatingsError, match="500"):
-        load_ratings(tmp_path, "u", Fetch(500))
+@pytest.mark.parametrize(
+    "fetch, reason",
+    [(Fetch(0, error=OSError("offline")), "offline"), (Fetch(304), "304"), (Fetch(500), "500")],
+)
+def test_fetch_failure_without_a_cache_fails(tmp_path, fetch, reason):
+    with pytest.raises(RatingsError, match=reason):
+        load_ratings(tmp_path, "u", fetch)
 
 
 def test_rating_defaults_are_empty():
-    assert Rating() == Rating(
-        removal="",
-        list="",
-        description="",
-        dependencies=(),
-        needed_by=(),
-    )
+    assert Rating() == Rating(removal="", list="", description="", dependencies=(), needed_by=())
 
 
 def test_header_shows_the_source_and_detail():

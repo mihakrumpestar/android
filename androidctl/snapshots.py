@@ -1,14 +1,4 @@
-"""The JSON files under .state that let a run be undone.
-
-A package snapshot records which packages were enabled before a disable. A
-profile snapshot records the value and state of every profile entry before an
-apply, including entries that had no value at all. Both are timestamped UTC so
-sorting by name sorts by time.
-
-Files are written with `uiu.artifacts.dumps`, the encoder the exported app
-artifacts use: one-space indent, sorted keys, one trailing newline. Nothing
-reads these files by key order.
-"""
+"""Undo records for package and profile changes. UTC filenames sort by creation time."""
 
 from __future__ import annotations
 
@@ -34,26 +24,36 @@ class PackageSnapshot:
     packages: dict[str, str]
 
     def enabled_in(self) -> list[str]:
-        """The packages this snapshot saw as enabled, sorted."""
         return sorted(name for name, state in self.packages.items() if state == "enabled")
 
     def summary(self, path: Path) -> str:
         return f"snapshot {path.name} ({self.created})"
 
 
-def write_json(path: Path, value: Any) -> None:
+def _write_snapshot(directory: Path, serial: str, **data: Any) -> Path:
+    """Keep the original filename unless another snapshot has the same second."""
+    timestamp, created = stamp()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
     except OSError as error:
-        raise SnapshotError(f"creating {path.parent}: {error}") from error
+        raise SnapshotError(f"creating {directory}: {error}") from error
     try:
-        body = artifacts.dumps(value)
+        body = artifacts.dumps({"created": created, "serial": serial, **data})
     except Exception as error:  # the encoder refuses values JSON cannot hold
-        raise SnapshotError(f"encoding {path}: {error}") from error
-    try:
-        path.write_bytes(body)
-    except OSError as error:
-        raise SnapshotError(f"writing {path}: {error}") from error
+        raise SnapshotError(f"encoding {directory}: {error}") from error
+    sequence = 0
+    while True:
+        # "." sorts after "-" so the first collision sorts after the original.
+        suffix = f".{sequence:06d}" if sequence else ""
+        path = directory / f"{timestamp}{suffix}-{serial}.json"
+        try:
+            with path.open("xb") as file:
+                file.write(body)
+            return path
+        except FileExistsError:
+            sequence += 1
+        except OSError as error:
+            raise SnapshotError(f"writing {path}: {error}") from error
 
 
 def read_json(path: Path) -> Any:
@@ -68,14 +68,7 @@ def read_json(path: Path) -> Any:
 
 
 def write_package_snapshot(state: Path | str, serial: str, states: dict[str, str]) -> Path:
-    """Save the states a caller already read from the device."""
-    stamp_value, created = stamp()
-    path = Path(state) / "snapshots" / f"{stamp_value}-{serial}.json"
-    write_json(
-        path,
-        {"created": created, "serial": serial, "packages": states},
-    )
-    return path
+    return _write_snapshot(Path(state) / "snapshots", serial, packages=states)
 
 
 def read_package_snapshot(path: Path | str) -> PackageSnapshot:
@@ -85,13 +78,10 @@ def read_package_snapshot(path: Path | str) -> PackageSnapshot:
         isinstance(name, str) and state in {"enabled", "disabled"}
         for name, state in packages.items()
     ):
-        # A snapshot is a map of package to state. A corrupt file is an error:
-        # accepting it here would turn corruption into "nothing to restore".
+        # Never turn corruption into "nothing to restore".
         raise SnapshotError(f"{path} is not a package snapshot")
     return PackageSnapshot(
-        created=str(body.get("created", "")),
-        serial=str(body.get("serial", "")),
-        packages=dict(packages),
+        str(body.get("created", "")), str(body.get("serial", "")), dict(packages)
     )
 
 
@@ -100,11 +90,10 @@ def newest_package_snapshot(state: Path | str, serial: str) -> Path:
 
 
 def newest_file(directory: Path, serial: str) -> Path:
-    """The lexically last `<stamp>-<serial>.json`, which is the newest one."""
-    matches = sorted(directory.glob(f"*-{serial}.json"))
-    if not matches:
+    newest = max(directory.glob(f"*-{serial}.json"), default=None)
+    if newest is None:
         raise SnapshotError(f"no snapshots for {serial} under {directory}")
-    return matches[-1]
+    return newest
 
 
 def stamp() -> tuple[str, str]:
@@ -115,8 +104,6 @@ def stamp() -> tuple[str, str]:
 
 @dataclass(frozen=True)
 class ProfileSnapshot:
-    """A profile run's undo record: every touched key and its state before."""
-
     created: str
     serial: str
     entries: dict[str, SnapshotEntry] | None = None
@@ -129,10 +116,7 @@ class ProfileSnapshot:
         if self.values is None:
             raise SnapshotError("not a profile snapshot")
         return {
-            key: SnapshotEntry(
-                state=State.EXPLICIT if value is not None else State.UNSET,
-                value=value or "",
-            )
+            key: SnapshotEntry(State.EXPLICIT if value is not None else State.UNSET, value or "")
             for key, value in self.values.items()
         }
 
@@ -140,63 +124,43 @@ class ProfileSnapshot:
 def write_profile_snapshot(
     state: Path | str, serial: str, entries: dict[str, SnapshotEntry]
 ) -> Path:
-    stamp_value, created = stamp()
-    path = Path(state) / "profile" / f"{stamp_value}-{serial}.json"
-    write_json(
-        path,
-        {
-            "created": created,
-            "serial": serial,
-            "entries": {
-                key: {"state": item.state.value, "value": item.value}
-                for key, item in entries.items()
-            },
-        },
-    )
-    return path
+    rows = {key: {"state": item.state.value, "value": item.value} for key, item in entries.items()}
+    return _write_snapshot(Path(state) / "profile", serial, entries=rows)
+
+
+def _value(path: Path | str, key: str, value: Any) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise SnapshotError(f"{path}: {key}: value is not a string")
+    return value
+
+
+def _entry(path: Path | str, key: str, item: Any) -> SnapshotEntry:
+    if not isinstance(item, dict):
+        raise SnapshotError(f"{path}: malformed entry {key!r}")
+    raw = item.get("state")
+    try:
+        # Only omitted or null states default to Unset, not arbitrary falsey values.
+        state = State.UNSET if raw is None else State(raw)
+    except ValueError as error:
+        raise SnapshotError(f"{path}: {key}: {error}") from error
+    return SnapshotEntry(state, _value(path, key, item.get("value")) or "")
 
 
 def read_profile_snapshot(path: Path | str) -> ProfileSnapshot:
     body = read_json(Path(path))
     if not isinstance(body, dict):
         raise SnapshotError(f"{path} is not a profile snapshot")
-    raw_entries = body.get("entries")
-    raw_values = body.get("values")
-    if raw_entries is not None and not isinstance(raw_entries, dict):
+    entries, values = body.get("entries"), body.get("values")
+    if entries is not None and not isinstance(entries, dict):
         raise SnapshotError(f"{path}: entries is not an object")
-    if raw_values is not None and not isinstance(raw_values, dict):
+    if values is not None and not isinstance(values, dict):
         raise SnapshotError(f"{path}: values is not an object")
-    entries = None
-    if isinstance(raw_entries, dict):
-        entries = {}
-        for key, item in raw_entries.items():
-            if not isinstance(item, dict):
-                raise SnapshotError(f"{path}: malformed entry {key!r}")
-            raw_state = item.get("state")
-            if raw_state is None:
-                # An omitted state means the key had no value: Unset.
-                state = State.UNSET
-            else:
-                try:
-                    state = State(raw_state)
-                except ValueError as error:
-                    raise SnapshotError(f"{path}: {key}: {error}") from error
-            value = item.get("value")
-            if value is not None and not isinstance(value, str):
-                raise SnapshotError(f"{path}: {key}: value is not a string")
-            entries[key] = SnapshotEntry(state=state, value=value or "")
-    values = None
-    if isinstance(raw_values, dict):
-        values = {}
-        for key, value in raw_values.items():
-            if value is not None and not isinstance(value, str):
-                raise SnapshotError(f"{path}: {key}: value is not a string")
-            values[key] = value
     if entries is None and values is None:
         raise SnapshotError(f"{path} is not a profile snapshot")
+    if entries is not None:
+        entries = {key: _entry(path, key, item) for key, item in entries.items()}
+    if values is not None:
+        values = {key: _value(path, key, value) for key, value in values.items()}
     return ProfileSnapshot(
-        created=str(body.get("created", "")),
-        serial=str(body.get("serial", "")),
-        entries=entries,
-        values=values,
+        str(body.get("created", "")), str(body.get("serial", "")), entries, values
     )

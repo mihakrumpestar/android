@@ -1,6 +1,6 @@
 # Android dotfiles
 
-Tooling and notes an Android phone, with 2 options: a custom ROM (a community-built Android image) and a stock firmware (what the manufacturer ships).
+Tooling and notes for provisioning an Android phone with a custom ROM or stock firmware.
 
 ## Guides
 
@@ -17,32 +17,27 @@ Run everything inside the devenv shell, which provides `adb` (the Android Debug 
 devenv shell
 ```
 
-Enable USB debugging on the phone and authorize the host. Run every command through `task`, never a built binary: the toolchains exist only inside devenv. Two Python commands live here: `androidctl` applies device state (packages, settings, app installs), and `uiu` replays per-app export/import recipes. The `ui-*` tasks run the second one.
+For device commands, enable USB debugging on the phone and authorize the host. Help and `task check` work without a phone.
 
 ## Commands
 
 ```sh
-task                      # list every task
-task check                # ruff, format check, pytest
-task report               # every package with the facts that decide a keep/kill call
-task health               # launcher, keyboard, roles, crash buffer
-task disable -- policy/packages.txt --dry-run
-task disable -- policy/packages.txt
-task restore              # re-enable everything the newest snapshot saw enabled
-task init                 # install Shizuku-Next and Obtainium, start Shizuku
-task install -- dev.imranr.obtainium   # install an app from its release, checksum verified
-task apply                # dry run of profile.conf and every app file
-task apply -- --yes       # write both
-task verify               # report drift across every declared entry
-task revert               # restore the values captured before the last apply
-task ui-list              # app backup recipes and their stored artifacts
-task ui-setup -- --app <package>     # run the in-app setup walk
-task ui-backup -- --app <package>    # export an app's own state
-task ui-verify -- --app <package>    # re-export and diff
-task ui-restore -- --app <package>   # replay the artifact, guarded
+uv run androidctl --help           # packages, settings and sync
+uv run uiu --help                  # in-app setup, backups and restore
+task check                         # lint, formatting and tests
 ```
 
-An app directory lives in `policy/data/<app>/`; the folder is the app's normalized name, lowercase and path friendly, e.g. `yamlauncher`. One `app.py` holds everything about that app: its package id, its release facts when `task install` or `task init` needs them, the device state it needs, and its walks for setup, backup and restore.
+Start with a preview:
+
+```sh
+uv run androidctl sync --from-phone  # phone settings → repository
+uv run androidctl sync --to-phone    # repository settings → phone
+uv run uiu list                      # app recipes and stored backups
+```
+
+See [Sync](docs/shared-setup.md#sync) to select keys or app backups. Add `--yes` to write changes. Replacing different app data also requires `--force`. An app preview runs its export UI; a settings-only preview does not.
+
+Device settings live in `policy/profile.conf`. Each `policy/data/<app>/app.py` declares the package ID, optional install instructions, app-specific settings and UI steps.
 
 ## License
 
