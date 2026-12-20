@@ -16,6 +16,7 @@ from xml.etree import ElementTree
 from . import publication
 from .device import DeviceError, UiDevice, _parse_screen, first_line
 from .recipe import Recipe, Step
+from .thumb import thumb_target
 from .transfer import Transfers, export_paths, merge_file
 from .tree import Node, Selector, TreeError, hit_target, resolve
 
@@ -139,7 +140,7 @@ class Runner(Transfers):
         except TreeError:
             pass
         else:
-            if step.checked is None or _checked_target(nodes, node).checked == step.checked:
+            if step.checked is None or self._switch(step, nodes, node).checked == step.checked:
                 return
         for child in step.steps:
             self.step(child)
@@ -188,7 +189,7 @@ class Runner(Transfers):
                 elif step.checked is None:
                     return
                 else:
-                    now = _checked_target(nodes, node).checked
+                    now = self._switch(step, nodes, node).checked
                     if now == step.checked:
                         return
                     last = DeviceError(
@@ -263,9 +264,14 @@ class Runner(Transfers):
                 f"checked is {str(target.checked).lower()}, want {str(step.checked).lower()}"
             )
 
+    def _switch(self, step: Step, nodes: list[Node], node: Node) -> Node:
+        if step.thumb:
+            return thumb_target(self.device, self.recipe.package, nodes, node)
+        return _checked_target(nodes, node)
+
     def _ensure(self, step: Step) -> None:
         nodes, node = _match(self, step)
-        target = _checked_target(nodes, node)
+        target = self._switch(step, nodes, node)
         if target.checked == step.checked:
             # A second tap would undo the previous run.
             return

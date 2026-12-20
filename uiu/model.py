@@ -34,6 +34,7 @@ class Step:
     newest: bool = False
     name: str = ""
     checked: bool | None = None
+    thumb: bool = False
     absent: bool = False
     command: str = ""
     steps: tuple[Step, ...] = ()

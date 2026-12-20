@@ -182,8 +182,8 @@ _ARGUMENTS: dict[str, dict[str, Callable[[Any, str], Any]]] = {
     "assert": {"checked": flag, "selector": _selector},
     "capture": {"name": text},
     "clear": {"selector": _selector},
-    "ensure": {"checked": flag, "selector": _selector},
-    "if_absent": {"checked": flag, "selector": _selector, "steps": _children},
+    "ensure": {"checked": flag, "selector": _selector, "thumb": flag},
+    "if_absent": {"checked": flag, "selector": _selector, "steps": _children, "thumb": flag},
     "key": {"code": text},
     "launch": {"clear": flag, "component": text},
     "pull": {"from": text, "newest": flag, "to": text},
@@ -193,7 +193,13 @@ _ARGUMENTS: dict[str, dict[str, Callable[[Any, str], Any]]] = {
     "sleep": {"seconds": number},
     "tap": {"duration": whole, "optional": flag, "selector": _selector},
     "type": {"selector": _selector, "text": text},
-    "wait": {"absent": flag, "checked": flag, "selector": _selector, "timeout": number},
+    "wait": {
+        "absent": flag,
+        "checked": flag,
+        "selector": _selector,
+        "timeout": number,
+        "thumb": flag,
+    },
 }
 _KNOWN_KEYS = {key for checks in _ARGUMENTS.values() for key in checks}
 _ATTRIBUTES = {"from": "source", "to": "target"}

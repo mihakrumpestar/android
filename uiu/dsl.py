@@ -56,9 +56,16 @@ def tap(*, duration: int = 0, optional: bool = False, **selector: Any) -> Step:
 
 
 def wait(
-    *, timeout: float = 10.0, checked: bool | None = None, absent: bool = False, **selector: Any
+    *,
+    timeout: float = 10.0,
+    checked: bool | None = None,
+    absent: bool = False,
+    thumb: bool = False,
+    **selector: Any,
 ) -> Step:
-    return _step("wait", selector=selector, timeout=timeout, checked=checked, absent=absent)
+    return _step(
+        "wait", selector=selector, timeout=timeout, checked=checked, absent=absent, thumb=thumb
+    )
 
 
 def type_text(text: str, **selector: Any) -> Step:
@@ -73,8 +80,8 @@ def assert_checked(checked: bool, **selector: Any) -> Step:
     return _step("assert", checked=checked, selector=selector)
 
 
-def ensure(checked: bool, **selector: Any) -> Step:
-    return _step("ensure", checked=checked, selector=selector)
+def ensure(checked: bool, *, thumb: bool = False, **selector: Any) -> Step:
+    return _step("ensure", checked=checked, thumb=thumb, selector=selector)
 
 
 def launch(component: str, *, clear: bool = False) -> Step:
@@ -111,8 +118,10 @@ def capture(name: str) -> Step:
     return _step("capture", name=name)
 
 
-def if_absent(*, steps: Iterable[Any], checked: bool | None = None, **selector: Any) -> Step:
-    return _step("if_absent", selector=selector, checked=checked, steps=steps)
+def if_absent(
+    *, steps: Iterable[Any], checked: bool | None = None, thumb: bool = False, **selector: Any
+) -> Step:
+    return _step("if_absent", selector=selector, checked=checked, steps=steps, thumb=thumb)
 
 
 def app(**facts: Any) -> App:

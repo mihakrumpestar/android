@@ -75,12 +75,7 @@ On a push, **`--yes` alone never overwrites differing app data**. Review the pre
 
 Some apps need manual setup before you can run their UI steps.
 
-- **Shizuku-Next**: grant auto-start, enable Start on boot, allow Background processes; Android 12+ otherwise kills the boot-started server. `WRITE_SECURE_SETTINGS` is an install permission, so `apply` cannot verify it:
-
-  ```sh
-  adb shell pm grant moe.shizuku.privileged.api android.permission.WRITE_SECURE_SETTINGS
-  ```
-
+- **Shizuku-Next**: finish the welcome screens and apply the profile first. With USB debugging connected, run `uv run uiu setup --app moe.shizuku.privileged.api` to grant and verify `WRITE_SECURE_SETTINGS` and configure startup and Watchdog.
 - **Mindful**: set the screen time limits and bedtime.
 - **MicroG**: run the self-check.
 - **Orbot**: start it and enable VPN mode.
@@ -132,6 +127,7 @@ A plain path moves one value; an identity (`apps[id=com.example.bank]`) moves on
 
 ```sh
 uv run uiu list                                         # recipes and stored exports
+uv run uiu setup --app moe.shizuku.privileged.api       # Shizuku-Next startup and watchdog
 uv run uiu setup --app com.aurora.store                  # run the in-app setup walk
 uv run uiu setup --app org.fossify.phone                 # turn off dialpad vibrations and beeps
 uv run uiu setup --app com.sec.android.app.clockpackage  # 05:40 weekday alarm
@@ -147,7 +143,7 @@ Run the Aves setup after installing Aves Libre on the Samsung phone. It sets and
 
 Obsidian's vault must be named like the desktop's, because that name is the remote folder; the first sync pulls notes, attachments and plugin settings. The engine is `uiu` (`uv run uiu`), driving uiautomator2 as the shell user. A step is one action: `launch`, `tap`, `type`, `clear`, `wait`, `key`, `scroll`, `sleep`, `pull`, `push`, `capture`, `assert`, `shell`, `ensure`, `if_absent`.
 
-Probe JSON uses `textContains` and `class` for the Python selectors `text_contains` and `class_name`. `assert_checked`, `ensure` and checked waits require an actual checkable control, not just a label. `ensure` taps only on a mismatch and waits for confirmation. `if_absent` also accepts an expected checked state. A plain `scroll` always swipes; use `uiu.workflows.scroll_to` to leave a visible target alone.
+Probe JSON uses `textContains` and `class` for the Python selectors `text_contains` and `class_name`. `assert_checked`, `ensure` and checked waits normally require an actual checkable control, not just a label. `ensure` taps only on a mismatch and waits for confirmation. For Shizuku-Next 14.0.47's unlabelled switches, `ensure(..., thumb=True)` reads the thumb position from a strip of the switch image and stops if it cannot tell. `if_absent` also accepts an expected checked state. A plain `scroll` always swipes; use `uiu.workflows.scroll_to` to leave a visible target alone.
 
 The shared picker waits for the DocumentsUI roots drawer, selects Downloads by title, waits for the drawer to close and selects the exact filename. It assumes English labels and the Google DocumentsUI resource IDs seen on the Samsung A56. OsmAnd's unlabelled drawer opener and Obsidian's gear and search field still use coordinates for a 1080×2340 screen. Allow for animation and import delays when adapting walks to another device. A `newest` pull accepts only one newly created matching file, never an old export.
 

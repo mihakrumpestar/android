@@ -135,6 +135,8 @@ def validate_step(step: Step) -> None:
     kind = step.kind
     if step.optional and kind != "tap":
         raise RecipeError("optional is only valid on tap")
+    if step.thumb and step.checked is None:
+        raise RecipeError(f"{kind}: thumb requires checked")
     if kind in ("tap", "clear", "wait", "assert", "ensure", "if_absent") and step.selector is None:
         raise RecipeError(f"{kind} needs selector")
     if kind == "launch":

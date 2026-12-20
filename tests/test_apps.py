@@ -154,7 +154,8 @@ def test_the_committed_shizuku_install_spec_loads() -> None:
     assert spec.checksum == "digest"
     assert spec.assets["universal"] == "shizuku-next.apk"
     assert spec.start == StartSpec("libshizuku.so", "shizuku_server")
-    assert parse_app(REPO / "policy/data/shizuku/app.py").recipe is None
+    recipe = parse_app(REPO / "policy/data/shizuku/app.py").recipe
+    assert recipe is not None and recipe.setup and not recipe.artifact
 
 
 def test_a_second_app_is_added_without_touching_shared_code(tmp_path: Path) -> None:
